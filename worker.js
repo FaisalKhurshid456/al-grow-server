@@ -213,6 +213,74 @@ async function runOnce(env) {
   return { ok: true, sentTotal: state.sentTotal, time: new Date().toISOString() };
 }
 
+// ---------- Provider API proxy (admin panel ke liye, CORS bypass) ----------
+// Panel browser se provider API aksar CORS ki wajah se nahi khulti, is liye
+// admin panel yahan POST JSON bhejta hai: {apiUrl, apiKey, action, ...extra}
+// Worker provider ko form POST karke us ka JSON wapis kar deta hai.
+// Mehfooz hudood: sirf https apiUrl, sirf services/balance/status/refill/
+// cancel actions. 'add' (order) yahan se NAHI — order sirf cron bhejta hai.
+const PROXY_ALLOWED_ACTIONS = ['services', 'balance', 'status', 'refill', 'cancel'];
+const CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type',
+};
+
+function proxyJson(data, status = 200) {
+  return Response.json(data, { status, headers: CORS_HEADERS });
+}
+
+async function handleProxy(request) {
+  if (request.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
+  if (request.method !== 'POST') {
+    return proxyJson({ error: 'Sirf POST allow hai' }, 405);
+  }
+  let payload;
+  try {
+    payload = await request.json();
+  } catch (e) {
+    return proxyJson({ error: 'JSON body ghalat hai' }, 400);
+  }
+  const { apiUrl, apiKey, action, ...extra } = payload || {};
+  if (!apiUrl || !apiKey || !action) {
+    return proxyJson({ error: 'apiUrl, apiKey aur action lazmi hain' }, 400);
+  }
+  let target;
+  try {
+    target = new URL(apiUrl);
+  } catch (e) {
+    return proxyJson({ error: 'apiUrl sahi nahi hai' }, 400);
+  }
+  if (target.protocol !== 'https:') {
+    return proxyJson({ error: 'Sirf https apiUrl allow hai' }, 400);
+  }
+  if (!PROXY_ALLOWED_ACTIONS.includes(String(action))) {
+    return proxyJson({ error: 'Ye action proxy se allow nahi hai: ' + action }, 403);
+  }
+  const params = { key: String(apiKey), action: String(action) };
+  for (const [k, v] of Object.entries(extra)) {
+    if (v === undefined || v === null) continue;
+    params[k] = String(v);
+  }
+  try {
+    const res = await fetch(target.toString(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(params).toString(),
+    });
+    const text = await res.text();
+    let data;
+    try { data = JSON.parse(text); } catch (e) {
+      return proxyJson({ error: 'Provider ne JSON jawab nahi diya (HTTP ' + res.status + '): ' + text.slice(0, 200) }, 502);
+    }
+    return proxyJson(data);
+  } catch (e) {
+    return proxyJson({ error: 'Provider tak pohanch nahi hui: ' + e.message }, 502);
+  }
+}
+
 export default {
   // Cron trigger — har minute
   async scheduled(event, env, ctx) {
@@ -222,6 +290,9 @@ export default {
   // Health check / manual test — browser me worker URL kholen
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    if (url.pathname === '/proxy') {
+      return handleProxy(request);
+    }
     if (url.pathname === '/' || url.pathname === '/health') {
       const cfg = getConfig(env);
       return Response.json({
