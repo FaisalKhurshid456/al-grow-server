@@ -1,13 +1,10 @@
 name = "al-grow-worker"
 main = "worker.js"
-compatibility_date = "2026-12-24"
+compatibility_date = "2026-12-23"
+
+[vars]
+SUPABASE_URL = "https://aufxzpxxfilmogbovjcq.supabase.co"
+PROVIDER_API_URL = "https://paksocialsmm.com/api/v2"
 
 [triggers]
 crons = ["* * * * *"]
-
-# Env vars / secrets yahan NA likhen. Cloudflare Dashboard >
-# Workers > al-grow-worker > Settings > Variables and Secrets me dalen:
-#   SUPABASE_URL          (Text)
-#   SUPABASE_SERVICE_KEY  (Secret)
-#   PROVIDER_API_URL      (Text)
-#   PROVIDER_API_KEY      (Secret)
