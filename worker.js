@@ -6,8 +6,13 @@
 // Settings > Variables and Secrets me dalen, code me kabhi na likhen):
 //   SUPABASE_URL          maslan https://aufxzpxxfilmogbovjcq.supabase.co
 //   SUPABASE_SERVICE_KEY  service_role key (Secret) — SIRF worker par
-//   PROVIDER_API_URL      maslan https://paksocialsmm.com/api/v2
-//   PROVIDER_API_KEY      provider panel ki API key (Secret)
+//   PROVIDER_API_URL      (optional fallback) maslan https://paksocialsmm.com/api/v2
+//   PROVIDER_API_KEY      (optional fallback) provider panel ki API key (Secret)
+//
+// MULTI-PROVIDER: asal providers Admin Panel > Providers me save hote hain
+// (settings table, key 'providers_api_key_data' — admin-read only). Worker
+// service.provider dekh kar usi provider ki apiUrl+apiKey se order bhejta
+// hai; wahan na mile to upar wale env PROVIDER_* fallback use hote hain.
 //
 // Cron: wrangler.toml me "* * * * *" (har minute). Dashboard se bhi
 // Worker > Settings > Triggers > Cron Triggers me yehi lagayen.
@@ -25,8 +30,8 @@ function getConfig(env) {
   cfg.missing = [];
   if (!cfg.SUPABASE_URL) cfg.missing.push('SUPABASE_URL');
   if (!cfg.SUPABASE_SERVICE_KEY) cfg.missing.push('SUPABASE_SERVICE_KEY');
-  if (!cfg.PROVIDER_API_URL) cfg.missing.push('PROVIDER_API_URL');
-  if (!cfg.PROVIDER_API_KEY) cfg.missing.push('PROVIDER_API_KEY');
+  // PROVIDER_* env sirf fallback hai — providers settings table se aate hain,
+  // is liye in ka na hona worker ko nahi rokta.
   return cfg;
 }
 
@@ -69,10 +74,64 @@ async function noteError(cfg, state, orderId, message) {
   }
 }
 
+// ---------- Multi-provider: settings se providers parho ----------
+// Admin Panel providers ko settings key 'providers_api_key_data' me JSON
+// array ki shakal me save karta hai: [{name, url, api_key}, ...]
+// (apiUrl/apiKey/api_url/key naam bhi qabool hain). Ye key admin-read only
+// hai; worker service key se parhta hai, customer ko kabhi nahi dikhti.
+function slugify(v) {
+  return String(v || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+}
+
+async function loadProviders(cfg, state) {
+  if (state.providers !== undefined) return state.providers;
+  state.providers = [];
+  try {
+    const rows = await sb(cfg,
+      'settings?key=eq.providers_api_key_data&select=value&limit=1');
+    let raw = rows && rows[0] ? rows[0].value : null;
+    if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch (e) { raw = null; } }
+    const list = Array.isArray(raw) ? raw
+      : (raw && typeof raw === 'object' ? Object.entries(raw).map(([name, v]) =>
+          (v && typeof v === 'object' ? { name, ...v } : null)).filter(Boolean) : []);
+    state.providers = list.map((p) => ({
+      name: String(p.name || p.provider || '').trim(),
+      url: String(p.url || p.apiUrl || p.api_url || '').trim(),
+      key: String(p.api_key || p.apiKey || p.key || '').trim(),
+    })).filter((p) => p.url && p.key);
+    log('Settings se providers mile:', state.providers.map((p) => p.name || p.url).join(', ') || '(koi nahi)');
+  } catch (e) {
+    log('Providers settings parhna fail (env fallback chalega):', e.message);
+  }
+  return state.providers;
+}
+
+// Service ke provider naam se sahi provider chuno (case-insensitive / slug
+// match, URL host se bhi). Na mile to env PROVIDER_* fallback.
+async function resolveProvider(cfg, state, providerName) {
+  const providers = await loadProviders(cfg, state);
+  const want = slugify(providerName);
+  if (want) {
+    const hit = providers.find((p) => slugify(p.name) === want)
+      || providers.find((p) => {
+        try { return slugify(new URL(p.url).hostname.replace(/^www\./, '').split('.')[0]) === want; }
+        catch (e) { return false; }
+      })
+      || providers.find((p) => slugify(p.name).includes(want) || want.includes(slugify(p.name)));
+    if (hit) return { ...hit, source: 'settings' };
+  }
+  if (cfg.PROVIDER_API_URL && cfg.PROVIDER_API_KEY) {
+    return { name: providerName || 'env-provider', url: cfg.PROVIDER_API_URL, key: cfg.PROVIDER_API_KEY, source: 'env' };
+  }
+  return null;
+}
+
 // ---------- Provider API (standard SMM panel v2) ----------
-async function providerCall(cfg, params) {
-  const body = new URLSearchParams({ key: cfg.PROVIDER_API_KEY, ...params });
-  const res = await fetch(cfg.PROVIDER_API_URL, {
+async function providerCall(cfg, params, provider) {
+  const target = provider && provider.url ? provider : null;
+  if (!target) throw new Error('Provider API URL/key nahi mila (Admin Panel > Providers me add karein)');
+  const body = new URLSearchParams({ key: target.key, ...params });
+  const res = await fetch(target.url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: body.toString(),
@@ -95,12 +154,16 @@ async function sendPendingOrders(cfg, state) {
   for (const order of orders || []) {
     // Service ki provider_service_id services table se lo
     let providerServiceId = null;
+    let serviceProvider = '';
     try {
       const rows = await sb(cfg,
         'services?id=eq.' + encodeURIComponent(order.service_id) +
         '&select=id,provider,provider_service_id&limit=1'
       );
-      if (rows && rows[0]) providerServiceId = rows[0].provider_service_id;
+      if (rows && rows[0]) {
+        providerServiceId = rows[0].provider_service_id;
+        serviceProvider = rows[0].provider || '';
+      }
     } catch (e) {
       await noteError(cfg, state, order.id, 'Service lookup fail: ' + e.message);
       continue;
@@ -109,6 +172,13 @@ async function sendPendingOrders(cfg, state) {
       await noteError(cfg, state, order.id,
         'Service "' + order.service_id + '" ki provider_service_id set nahi hai. ' +
         'Admin Panel > Services me is service ko provider ki asal service ID se joren, phir order khud chala jayega.');
+      continue;
+    }
+    const provider = await resolveProvider(cfg, state, serviceProvider);
+    if (!provider) {
+      await noteError(cfg, state, order.id,
+        'Provider "' + (serviceProvider || '(naam nahi)') + '" ki API URL/key nahi mili. ' +
+        'Admin Panel > Providers me ye provider add karein, phir order khud chala jayega.');
       continue;
     }
 
@@ -132,7 +202,7 @@ async function sendPendingOrders(cfg, state) {
         service: String(providerServiceId),
         link: order.link,
         quantity: String(order.quantity),
-      });
+      }, provider);
       const providerOrderId = data && (data.order || data.order_id || data.id);
       if (!providerOrderId) throw new Error('Provider jawab me order id nahi: ' + JSON.stringify(data).slice(0, 200));
 
@@ -153,7 +223,7 @@ async function sendPendingOrders(cfg, state) {
         } else throw e;
       });
       state.sentTotal++;
-      log('Order #' + order.id + ' provider ko chala gaya, provider order id:', providerOrderId);
+      log('Order #' + order.id + ' provider "' + (provider.name || provider.url) + '" (' + provider.source + ') ko chala gaya, provider order id:', providerOrderId);
     } catch (e) {
       // Fail: status wapis pending taake agle minute dobara koshish ho.
       try {
@@ -177,14 +247,27 @@ function mapProviderStatus(s) {
   return 'processing';
 }
 
-async function checkProcessingOrders(cfg) {
+async function checkProcessingOrders(cfg, state) {
   const orders = await sb(cfg,
     'orders?status=eq.processing&provider_order_id=not.is.null&order=created_at.asc&limit=50' +
-    '&select=id,provider_order_id'
+    '&select=id,service_id,provider_order_id'
   );
   for (const order of orders || []) {
     try {
-      const data = await providerCall(cfg, { action: 'status', order: String(order.provider_order_id) });
+      // Status bhi usi provider se poochho jis par order gaya tha
+      let serviceProvider = '';
+      try {
+        const rows = await sb(cfg,
+          'services?id=eq.' + encodeURIComponent(order.service_id) +
+          '&select=provider&limit=1');
+        if (rows && rows[0]) serviceProvider = rows[0].provider || '';
+      } catch (e) { /* provider naam na mile to env fallback */ }
+      const provider = await resolveProvider(cfg, state, serviceProvider);
+      if (!provider) {
+        log('Order #' + order.id + ' status check skip: provider "' + serviceProvider + '" nahi mila');
+        continue;
+      }
+      const data = await providerCall(cfg, { action: 'status', order: String(order.provider_order_id) }, provider);
       const next = mapProviderStatus(data && data.status);
       if (next !== 'processing') {
         await sb(cfg, 'orders?id=eq.' + order.id, {
@@ -209,7 +292,7 @@ async function runOnce(env) {
     return { ok: false, missing: cfg.missing, sentTotal: 0 };
   }
   await sendPendingOrders(cfg, state);
-  await checkProcessingOrders(cfg);
+  await checkProcessingOrders(cfg, state);
   return { ok: true, sentTotal: state.sentTotal, time: new Date().toISOString() };
 }
 
@@ -298,7 +381,7 @@ export default {
       return Response.json({
         ok: !cfg.missing.length,
         service: 'al-grow-worker',
-        provider: cfg.PROVIDER_API_URL ? new URL(cfg.PROVIDER_API_URL).host : null,
+        provider: cfg.PROVIDER_API_URL ? new URL(cfg.PROVIDER_API_URL).host : 'multi-provider (Admin Panel settings)',
         missing: cfg.missing,
         time: new Date().toISOString(),
       });
