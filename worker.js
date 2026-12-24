@@ -455,6 +455,7 @@ async function runOnce(env) {
   // Har ghante provider balance alert, rozana rates taaza (andar time check hai)
   try { await checkProviderBalancesHourly(cfg, state); } catch (e) { log('Provider balance hourly fail:', e.message); }
   try { await refreshProviderRatesDaily(cfg, state); } catch (e) { log('Rates daily refresh fail:', e.message); }
+  try { await weeklyBackupNote(cfg, state); } catch (e) { log('Backup note fail:', e.message); }
   return { ok: true, sentTotal: state.sentTotal, time: new Date().toISOString() };
 }
 
@@ -983,6 +984,110 @@ async function handleSafepayWebhook(request, env) {
 }
 
 
+/* ===== ROUND 2: order track (bina login), customer review, haftawar
+   backup reminder note ===== */
+// Track/review par zyada koshish rokne ke liye sada in-memory limit
+const trackAttempts = new Map();
+function trackRateLimited(ip) {
+  const now = Date.now();
+  const arr = (trackAttempts.get(ip) || []).filter((t) => now - t < 60 * 60 * 1000);
+  arr.push(now);
+  trackAttempts.set(ip, arr);
+  if (trackAttempts.size > 5000) trackAttempts.clear();
+  return arr.length > 30;
+}
+// POST /track {orderId, key} — key wohi email ya wohi link jo order par
+// diya tha. Sirf match hone par order dikhta hai, email/link wapis nahi
+// bheja jata (privacy).
+async function handleTrack(request, env) {
+  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
+  if (request.method !== 'POST') return proxyJson({ ok: false, error: 'POST karein' }, 405);
+  const ip = request.headers.get('cf-connecting-ip') || 'unknown';
+  if (trackRateLimited(ip)) {
+    return proxyJson({ ok: false, error: 'Bohat zyada koshish ho gayi — kuch dair baad dobara try karein' }, 429);
+  }
+  const cfg = getConfig(env);
+  if (cfg.missing.length) return proxyJson({ ok: false, error: 'Server set nahi hai' }, 500);
+  let body;
+  try { body = await request.json(); } catch (e) { return proxyJson({ ok: false, error: 'Ghalat data' }, 400); }
+  const oid = parseInt(body.orderId);
+  const key = String(body.key || '').trim();
+  if (!oid || !key) return proxyJson({ ok: false, error: 'Order number aur email/link likhein' }, 400);
+  const notFound = () => proxyJson({ ok: false, error: 'Order nahi mila — number ya email/link ghalat hai' }, 404);
+  const rows = await sb(cfg, 'orders?id=eq.' + oid +
+    '&select=id,user_id,service_name,service_id,link,quantity,charge,status,created_at&limit=1');
+  if (!rows || !rows.length) return notFound();
+  const o = rows[0];
+  let match = false;
+  if (key.includes('@')) {
+    const prof = await sb(cfg, 'profiles?id=eq.' + o.user_id + '&select=email&limit=1');
+    const email = prof && prof[0] ? String(prof[0].email || '') : '';
+    match = email.toLowerCase() === key.toLowerCase();
+  } else {
+    match = String(o.link || '').trim().toLowerCase() === key.toLowerCase();
+  }
+  if (!match) return notFound();
+  return proxyJson({ ok: true, order: {
+    id: o.id, service_name: o.service_name || o.service_id, quantity: o.quantity,
+    charge: o.charge, status: o.status, created_at: o.created_at,
+  } });
+}
+// POST /review {orderId, stars, text} + Authorization: Bearer <user token>
+// Sirf apne completed order par review; settings reviews_data me pending
+// jata hai, admin approve kare to homepage par dikhta hai.
+async function handleReview(request, env) {
+  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
+  if (request.method !== 'POST') return proxyJson({ ok: false, error: 'POST karein' }, 405);
+  const cfg = getConfig(env);
+  if (cfg.missing.length) return proxyJson({ ok: false, error: 'Server set nahi hai' }, 500);
+  const auth = request.headers.get('authorization') || '';
+  const token = auth.replace(/^Bearer\s+/i, '').trim();
+  if (!token) return proxyJson({ ok: false, error: 'Pehle Login karein' }, 401);
+  const userRes = await fetch(cfg.SUPABASE_URL + '/auth/v1/user', {
+    headers: { apikey: cfg.SUPABASE_SERVICE_KEY, Authorization: 'Bearer ' + token },
+  });
+  if (!userRes.ok) return proxyJson({ ok: false, error: 'Login khatam ho gaya — dobara login karein' }, 401);
+  const user = await userRes.json();
+  let body;
+  try { body = await request.json(); } catch (e) { return proxyJson({ ok: false, error: 'Ghalat data' }, 400); }
+  const oid = parseInt(body.orderId);
+  const stars = Math.max(1, Math.min(5, parseInt(body.stars) || 0));
+  const text = String(body.text || '').trim().slice(0, 500);
+  if (!oid || !stars || !text) return proxyJson({ ok: false, error: 'Star aur review likhein' }, 400);
+  const rows = await sb(cfg, 'orders?id=eq.' + oid + '&select=id,user_id,service_name,status&limit=1');
+  if (!rows || !rows.length || rows[0].user_id !== user.id) {
+    return proxyJson({ ok: false, error: 'Ye order aap ka nahi mila' }, 404);
+  }
+  if (String(rows[0].status).toLowerCase() !== 'completed') {
+    return proxyJson({ ok: false, error: 'Review sirf mukammal (completed) order par de sakte hain' }, 400);
+  }
+  const st = await loadSettingsMap(cfg, {});
+  let list = [];
+  try { list = JSON.parse(st.reviews_data || '[]'); if (!Array.isArray(list)) list = []; } catch (e) { list = []; }
+  if (list.some((r) => String(r.orderId) === String(oid))) {
+    return proxyJson({ ok: false, error: 'Is order ka review pehle se diya hua hai' }, 400);
+  }
+  const fullName = (user.user_metadata && user.user_metadata.full_name) || '';
+  const name = fullName ? String(fullName).split(' ')[0] : 'Customer';
+  list.push({
+    id: 'r' + Date.now(), orderId: oid, name: name, stars: stars, text: text,
+    service: rows[0].service_name || '', status: 'pending', at: new Date().toISOString(),
+  });
+  await saveSetting(cfg, {}, 'reviews_data', JSON.stringify(list.slice(-300)));
+  log('Naya review pending: order #' + oid + ', ' + stars + ' star');
+  return proxyJson({ ok: true });
+}
+// Hafte me ek dafa backup reminder note settings me likho — admin
+// dashboard is se alert dikhata hai agar backup purana ho.
+async function weeklyBackupNote(cfg, state) {
+  const st = await loadSettingsMap(cfg, state);
+  const last = Date.parse(st.backup_weekly_note_at || '') || 0;
+  if (Date.now() - last < 7 * 24 * 60 * 60 * 1000) return;
+  await saveSetting(cfg, state, 'backup_weekly_note_at', new Date().toISOString());
+  const lastBackup = st.backup_last_at || 'kabhi nahi';
+  log('Haftawar backup reminder note likh diya — aakhri backup:', lastBackup);
+}
+
 export default {
   // Cron trigger — har minute
   async scheduled(event, env, ctx) {
@@ -994,6 +1099,12 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === '/proxy') {
       return handleProxy(request);
+    }
+    if (url.pathname === '/track') {
+      return handleTrack(request, env);
+    }
+    if (url.pathname === '/review') {
+      return handleReview(request, env);
     }
     if (url.pathname === '/pay') {
       return handlePay(request, env);
