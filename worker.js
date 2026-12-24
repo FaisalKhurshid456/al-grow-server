@@ -469,7 +469,7 @@ const PROXY_ALLOWED_ACTIONS = ['services', 'balance', 'status', 'refill', 'cance
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
 };
 
 function proxyJson(data, status = 200) {
@@ -1077,6 +1077,48 @@ async function handleReview(request, env) {
   log('Naya review pending: order #' + oid + ', ' + stars + ' star');
   return proxyJson({ ok: true });
 }
+
+// POST /apikey + Authorization: Bearer <supabase user token>
+// Database ke generate_api_key() function me gen_random_bytes missing tha
+// (pgcrypto extension nahi), is liye key yahan worker me crypto se banti
+// hai aur profiles.api_key service key se update hoti hai.
+async function handleApiKey(request, env) {
+  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
+  if (request.method !== 'POST') return proxyJson({ ok: false, error: 'POST karein' }, 405);
+  const cfg = getConfig(env);
+  if (cfg.missing.length) return proxyJson({ ok: false, error: 'Server set nahi hai — kuch dair baad dobara try karein' }, 500);
+  const auth = request.headers.get('authorization') || '';
+  const token = auth.replace(/^Bearer\s+/i, '').trim();
+  if (!token) return proxyJson({ ok: false, error: 'Pehle Login karein' }, 401);
+  try {
+    const userRes = await fetch(cfg.SUPABASE_URL + '/auth/v1/user', {
+      headers: { apikey: cfg.SUPABASE_SERVICE_KEY, Authorization: 'Bearer ' + token },
+    });
+    if (!userRes.ok) return proxyJson({ ok: false, error: 'Login khatam ho gaya — dobara login karein' }, 401);
+    const user = await userRes.json();
+    if (!user || !user.id) return proxyJson({ ok: false, error: 'Login khatam ho gaya — dobara login karein' }, 401);
+    const bytes = new Uint8Array(24);
+    crypto.getRandomValues(bytes);
+    const key = 'ag_' + Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    const rows = await sb(cfg, 'profiles?id=eq.' + encodeURIComponent(user.id), {
+      method: 'PATCH',
+      body: JSON.stringify({ api_key: key }),
+    });
+    if (!rows || !rows.length) {
+      await sb(cfg, 'profiles', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
+        body: JSON.stringify({ id: user.id, email: user.email || '', api_key: key }),
+      });
+    }
+    log('API key generate ho gayi user:', user.id);
+    return proxyJson({ ok: true, api_key: key, key: key });
+  } catch (e) {
+    log('API key error:', e.message);
+    return proxyJson({ ok: false, error: 'API key nahi ban saki — kuch dair baad dobara try karein' }, 500);
+  }
+}
+
 // Hafte me ek dafa backup reminder note settings me likho — admin
 // dashboard is se alert dikhata hai agar backup purana ho.
 async function weeklyBackupNote(cfg, state) {
@@ -1105,6 +1147,9 @@ export default {
     }
     if (url.pathname === '/review') {
       return handleReview(request, env);
+    }
+    if (url.pathname === '/apikey') {
+      return handleApiKey(request, env);
     }
     if (url.pathname === '/pay') {
       return handlePay(request, env);
