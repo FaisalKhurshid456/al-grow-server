@@ -338,7 +338,7 @@ async function checkProviderBalancesHourly(cfg, state) {
       const thr = /pkr|rs/i.test(cur) ? thrRs : thrUsd;
       list.push({ name: p.name, balance: isFinite(bal) ? bal : null, currency: cur, low: isFinite(bal) && bal < thr });
     } catch (e) {
-      list.push({ name: p.name, balance: null, currency: '', low: false, error: String(e.message).slice(0, 120) });
+      list.push({ name: p.name, balance: null, currency: '', low: false, error: 'Balance check nahi ho saka' });
     }
   }
   try {
@@ -519,11 +519,11 @@ async function handleProxy(request) {
     const text = await res.text();
     let data;
     try { data = JSON.parse(text); } catch (e) {
-      return proxyJson({ error: 'Provider ne JSON jawab nahi diya (HTTP ' + res.status + '): ' + text.slice(0, 200) }, 502);
+      return proxyJson({ error: 'Provider ne sahi jawab nahi diya — API URL/key check karein' }, 502);
     }
     return proxyJson(data);
   } catch (e) {
-    return proxyJson({ error: 'Provider tak pohanch nahi hui: ' + e.message }, 502);
+    return proxyJson({ error: 'Provider tak pohanch nahi hui — kuch dair baad dobara try karein' }, 502);
   }
 }
 
@@ -1119,6 +1119,72 @@ async function handleApiKey(request, env) {
   }
 }
 
+
+// POST /placeorder — place_order RPC database me ghayab ho to fallback rasta.
+// Token verify, balance check + claim-guard deduct (purana balance match ho
+// tabhi kata jata hai), order insert; insert fail ho to balance wapas.
+async function handlePlaceOrder(request, env) {
+  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
+  if (request.method !== 'POST') return proxyJson({ ok: false, error: 'POST karein' }, 405);
+  const cfg = getConfig(env);
+  if (cfg.missing.length) return proxyJson({ ok: false, error: 'Server set nahi hai — kuch dair baad dobara try karein' }, 500);
+  const token = (request.headers.get('authorization') || '').replace(/^Bearer\s+/i, '').trim();
+  if (!token) return proxyJson({ ok: false, error: 'Pehle Login karein' }, 401);
+  let body;
+  try { body = await request.json(); } catch (e) { return proxyJson({ ok: false, error: 'Data ghalat hai — dobara try karein' }, 400); }
+  const charge = Number(body.p_charge), qty = parseInt(body.p_quantity, 10);
+  if (!body.p_service_id || !body.p_link || !(charge > 0) || !(qty > 0)) {
+    return proxyJson({ ok: false, error: 'Order ki maloomat theek nahi hai — dobara check karein' }, 400);
+  }
+  try {
+    const userRes = await fetch(cfg.SUPABASE_URL + '/auth/v1/user', {
+      headers: { apikey: cfg.SUPABASE_SERVICE_KEY, Authorization: 'Bearer ' + token },
+    });
+    if (!userRes.ok) return proxyJson({ ok: false, error: 'Login khatam ho gaya — dobara login karein' }, 401);
+    const user = await userRes.json();
+    if (!user || !user.id) return proxyJson({ ok: false, error: 'Login khatam ho gaya — dobara login karein' }, 401);
+    let deducted = null;
+    for (let attempt = 0; attempt < 3 && deducted === null; attempt++) {
+      const rows = await sb(cfg, 'profiles?id=eq.' + encodeURIComponent(user.id) + '&select=id,balance,blocked&limit=1');
+      const prof = rows && rows[0];
+      if (!prof) return proxyJson({ ok: false, error: 'Account nahi mila — dobara login karein' }, 400);
+      if (prof.blocked) return proxyJson({ ok: false, error: 'Aap ka account band hai — support se rabta karein' }, 403);
+      const bal = Number(prof.balance || 0);
+      if (bal < charge) return proxyJson({ ok: false, error: 'Balance kam hai — pehle Add Funds karein' }, 400);
+      const newBal = Math.round((bal - charge) * 100) / 100;
+      const upd = await sb(cfg, 'profiles?id=eq.' + encodeURIComponent(user.id) + '&balance=eq.' + bal, {
+        method: 'PATCH', body: JSON.stringify({ balance: newBal }),
+      });
+      if (upd && upd.length) deducted = { from: bal, to: newBal };
+    }
+    if (deducted === null) return proxyJson({ ok: false, error: 'Order nahi ho saka — kuch dair baad dobara try karein' }, 409);
+    try {
+      const ins = await sb(cfg, 'orders', {
+        method: 'POST',
+        body: JSON.stringify({
+          user_id: user.id, service_id: String(body.p_service_id),
+          service_name: String(body.p_service_name || ''), link: String(body.p_link),
+          quantity: qty, charge: charge, status: 'pending',
+        }),
+      });
+      const order = Array.isArray(ins) ? ins[0] : ins;
+      log('Fallback order place ho gaya:', order && order.id, 'user:', user.id);
+      return proxyJson({ ok: true, order: order });
+    } catch (e) {
+      log('Fallback order insert fail, balance wapas:', e.message);
+      try {
+        await sb(cfg, 'profiles?id=eq.' + encodeURIComponent(user.id) + '&balance=eq.' + deducted.to, {
+          method: 'PATCH', body: JSON.stringify({ balance: deducted.from }),
+        });
+      } catch (e2) { log('Balance wapas karna fail:', e2.message); }
+      return proxyJson({ ok: false, error: 'Order nahi ho saka — balance wapas kar diya hai, kuch dair baad dobara try karein' }, 500);
+    }
+  } catch (e) {
+    log('PlaceOrder fallback error:', e.message);
+    return proxyJson({ ok: false, error: 'Order nahi ho saka — kuch dair baad dobara try karein' }, 500);
+  }
+}
+
 // Hafte me ek dafa backup reminder note settings me likho — admin
 // dashboard is se alert dikhata hai agar backup purana ho.
 async function weeklyBackupNote(cfg, state) {
@@ -1147,6 +1213,9 @@ export default {
     }
     if (url.pathname === '/review') {
       return handleReview(request, env);
+    }
+    if (url.pathname === '/placeorder') {
+      return handlePlaceOrder(request, env);
     }
     if (url.pathname === '/apikey') {
       return handleApiKey(request, env);
@@ -1178,7 +1247,7 @@ export default {
         const result = await runOnce(env);
         return Response.json(result);
       } catch (e) {
-        return Response.json({ ok: false, error: e.message }, { status: 500 });
+        return Response.json({ ok: false, error: 'Kaam nahi ho saka — kuch dair baad dobara try karein' }, { status: 500 });
       }
     }
     return new Response('Not found', { status: 404 });
