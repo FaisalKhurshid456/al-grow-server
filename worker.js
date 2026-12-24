@@ -148,7 +148,7 @@ async function providerCall(cfg, params, provider) {
 // ---------- Pending orders provider ko bhejo ----------
 async function sendPendingOrders(cfg, state) {
   const orders = await sb(cfg,
-    'orders?status=eq.pending&provider_order_id=is.null&order=created_at.asc&limit=20' +
+    'orders?status=eq.pending&provider_order_id=is.null&service_id=neq.child-panel&order=created_at.asc&limit=20' +
     '&select=id,service_id,service_name,link,quantity'
   );
   for (const order of orders || []) {
@@ -250,7 +250,7 @@ function mapProviderStatus(s) {
 async function checkProcessingOrders(cfg, state) {
   const orders = await sb(cfg,
     'orders?status=eq.processing&provider_order_id=not.is.null&order=created_at.asc&limit=50' +
-    '&select=id,service_id,provider_order_id'
+    '&select=id,service_id,provider_order_id,user_id,charge'
   );
   for (const order of orders || []) {
     try {
@@ -269,19 +269,178 @@ async function checkProcessingOrders(cfg, state) {
       }
       const data = await providerCall(cfg, { action: 'status', order: String(order.provider_order_id) }, provider);
       const next = mapProviderStatus(data && data.status);
-      if (next !== 'processing') {
+      if (next === 'cancelled') {
+        const st = await loadSettingsMap(cfg, state);
+        if (featOnW(st, 'feat_auto_refund')) {
+          await refundCancelledOrder(cfg, state, order);
+        } else {
+          await sb(cfg, 'orders?id=eq.' + order.id + '&status=eq.processing', {
+            method: 'PATCH', body: JSON.stringify({ status: 'cancelled' }),
+          });
+          log('Order #' + order.id + ' cancelled (auto refund band hai — admin manual refund kare)');
+        }
+      } else if (next !== 'processing') {
         await sb(cfg, 'orders?id=eq.' + order.id, {
           method: 'PATCH',
           body: JSON.stringify({ status: next }),
         });
         log('Order #' + order.id + ' (provider ' + order.provider_order_id + ') ->', next,
             data.remains !== undefined ? '(remains: ' + data.remains + ')' : '');
-        // Cancelled par refund admin panel se manual karein (double-refund bachao).
       }
     } catch (e) {
       log('Order #' + order.id + ' status check fail:', e.message);
     }
   }
+}
+
+// ---------- NAYE FEATURES: settings, provider balance alert, rates fresh ----------
+// Settings table se tamam settings parho (service key, admin-only keys समेत)
+async function loadSettingsMap(cfg, state) {
+  if (state.settingsMap !== undefined) return state.settingsMap;
+  state.settingsMap = {};
+  try {
+    const rows = await sb(cfg, 'settings?select=key,value');
+    (rows || []).forEach((r) => { state.settingsMap[r.key] = r.value; });
+  } catch (e) { log('Settings parhna fail:', e.message); }
+  return state.settingsMap;
+}
+function featOnW(st, key) {
+  const v = st[key];
+  return v === undefined || v === '' || v === 'on' || v === 'true' || v === true;
+}
+async function saveSetting(cfg, state, key, value) {
+  await sb(cfg, 'settings', {
+    method: 'POST',
+    headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
+    body: JSON.stringify({ key: key, value: String(value) }),
+  });
+  if (state.settingsMap) state.settingsMap[key] = String(value);
+}
+
+// Har ghante: sab providers ka balance check, kam ho to alert settings me
+// likho (admin dashboard laal warning dikhata hai). WhatsApp asal bhejna
+// bina WhatsApp API ke mumkin nahi — panel alert + WhatsApp button hai.
+async function checkProviderBalancesHourly(cfg, state) {
+  const st = await loadSettingsMap(cfg, state);
+  if (!featOnW(st, 'feat_provider_alert')) return;
+  const last = Date.parse(st.provider_balance_checked_at || '') || 0;
+  if (Date.now() - last < 60 * 60 * 1000) return; // ghante me ek dafa
+  const providers = await loadProviders(cfg, state);
+  if (!providers.length) return;
+  const thrUsd = parseFloat(st.provider_balance_threshold_usd) || 5;
+  const thrRs = parseFloat(st.provider_balance_threshold_rs) || 1000;
+  const list = [];
+  for (const p of providers) {
+    try {
+      const data = await providerCall(cfg, { action: 'balance' }, p);
+      const bal = parseFloat(data && data.balance);
+      const cur = (data && data.currency) || 'USD';
+      const thr = /pkr|rs/i.test(cur) ? thrRs : thrUsd;
+      list.push({ name: p.name, balance: isFinite(bal) ? bal : null, currency: cur, low: isFinite(bal) && bal < thr });
+    } catch (e) {
+      list.push({ name: p.name, balance: null, currency: '', low: false, error: String(e.message).slice(0, 120) });
+    }
+  }
+  try {
+    await saveSetting(cfg, state, 'provider_alerts_api_key_data',
+      JSON.stringify({ checked_at: new Date().toISOString(), list: list }));
+    await saveSetting(cfg, state, 'provider_balance_checked_at', new Date().toISOString());
+    const low = list.filter((x) => x.low);
+    log('Provider balance check:', list.map((x) => x.name + '=' + x.balance + ' ' + x.currency).join(', '),
+      low.length ? '| KAM BALANCE: ' + low.map((x) => x.name).join(', ') : '| sab theek');
+  } catch (e) { log('Provider alert save fail:', e.message); }
+}
+
+// Rozana ek dafa: providers se taaza rates. Rate badla ho to margin ke
+// saath update, jo service provider par na mile wo band (active=false).
+// Manual services (bina provider_service_id) ko haath nahi lagta.
+async function refreshProviderRatesDaily(cfg, state) {
+  const st = await loadSettingsMap(cfg, state);
+  if (!featOnW(st, 'feat_rate_refresh')) return;
+  const last = Date.parse(st.rate_refresh_at || '') || 0;
+  if (Date.now() - last < 24 * 60 * 60 * 1000) return; // roz ek dafa
+  const providers = await loadProviders(cfg, state);
+  if (!providers.length) return;
+  const margin = parseFloat(st.margin_percent); const marginPct = isFinite(margin) ? margin : 60;
+  const usd = parseFloat(st.usd_rate); const usdRate = usd > 0 ? usd : 276.43;
+  // Apni tamam provider services page by page (1000 limit)
+  const mine = [];
+  for (let from = 0; from < 100000; from += 1000) {
+    const rows = await sb(cfg, 'services?provider_service_id=not.is.null' +
+      '&select=id,name,category,rate,min,max,provider,provider_service_id,active' +
+      '&order=id&limit=1000&offset=' + from);
+    (rows || []).forEach((r) => mine.push(r));
+    if (!rows || rows.length < 1000) break;
+  }
+  let updated = 0, disabled = 0, checked = 0; const lines = [];
+  for (const p of providers) {
+    let raw;
+    try { raw = await providerCall(cfg, { action: 'services' }, p); }
+    catch (e) { lines.push(p.name + ': fail (' + e.message + ')'); continue; }
+    if (!Array.isArray(raw)) { lines.push(p.name + ': services list nahi mili'); continue; }
+    const byId = {};
+    raw.forEach((s) => { byId[String(s.service)] = s; });
+    const rows = mine.filter((r) => slugify(r.provider) === slugify(p.name) &&
+      String(r.provider_service_id || '').trim() !== '');
+    const ups = [];
+    rows.forEach((r) => {
+      checked++;
+      const s = byId[String(r.provider_service_id)];
+      if (!s) { if (r.active) { ups.push({ ...r, active: false }); disabled++; } return; }
+      const cost = parseFloat(s.rate);
+      if (!(cost >= 0)) return;
+      const newRate = Math.round(cost * usdRate * (1 + marginPct / 100) * 100) / 100;
+      const newMin = parseInt(s.min) || r.min;
+      const newMax = parseInt(s.max) || r.max;
+      if (newRate !== Number(r.rate) || newMin !== Number(r.min) || newMax !== Number(r.max) || !r.active) {
+        ups.push({ ...r, rate: newRate, min: newMin, max: newMax, active: true });
+        updated++;
+      }
+    });
+    for (let i = 0; i < ups.length; i += 100) {
+      await sb(cfg, 'services', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
+        body: JSON.stringify(ups.slice(i, i + 100)),
+      });
+    }
+    lines.push(p.name + ': ' + rows.length + ' services check huin');
+  }
+  try {
+    await saveSetting(cfg, state, 'rate_refresh_report_api_key_data',
+      JSON.stringify({ at: new Date().toISOString(), checked: checked, updated: updated, disabled: disabled, lines: lines }));
+    await saveSetting(cfg, state, 'rate_refresh_at', new Date().toISOString());
+  } catch (e) { log('Rate refresh report save fail:', e.message); }
+  log('Rates taaza:', 'check', checked, 'update', updated, 'band', disabled);
+}
+
+// Order cancel/fail par customer balance khud wapis (auto refund).
+// Duplicate guard: status sirf processing se cancelled claim hota hai —
+// jo order pehle cancelled ho chuka, us par dobara refund nahi hota.
+async function refundCancelledOrder(cfg, state, order) {
+  const claimed = await sb(cfg,
+    'orders?id=eq.' + order.id + '&status=eq.processing',
+    { method: 'PATCH', body: JSON.stringify({ status: 'cancelled' }) });
+  if (!claimed || !claimed.length) {
+    log('Order #' + order.id + ' refund skip — status pehle badal chuka (duplicate guard)');
+    return false;
+  }
+  const charge = Number(order.charge || 0);
+  if (charge > 0 && order.user_id) {
+    const rows = await sb(cfg, 'profiles?id=eq.' + order.user_id + '&select=id,balance&limit=1');
+    if (rows && rows[0]) {
+      const newBal = Math.round((Number(rows[0].balance || 0) + charge) * 100) / 100;
+      await sb(cfg, 'profiles?id=eq.' + order.user_id, {
+        method: 'PATCH', body: JSON.stringify({ balance: newBal }),
+      });
+      log('Order #' + order.id + ' cancelled — Rs ' + charge + ' customer ko auto refund, naya balance Rs ' + newBal);
+    } else {
+      log('Order #' + order.id + ' refund fail — profile nahi mili');
+    }
+  }
+  await noteError(cfg, state, order.id,
+    'Provider ne order cancel kiya — Rs ' + charge + ' customer balance me auto refund ho gaya.');
+  return true;
 }
 
 async function runOnce(env) {
@@ -293,6 +452,9 @@ async function runOnce(env) {
   }
   await sendPendingOrders(cfg, state);
   await checkProcessingOrders(cfg, state);
+  // Har ghante provider balance alert, rozana rates taaza (andar time check hai)
+  try { await checkProviderBalancesHourly(cfg, state); } catch (e) { log('Provider balance hourly fail:', e.message); }
+  try { await refreshProviderRatesDaily(cfg, state); } catch (e) { log('Rates daily refresh fail:', e.message); }
   return { ok: true, sentTotal: state.sentTotal, time: new Date().toISOString() };
 }
 
