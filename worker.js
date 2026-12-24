@@ -364,6 +364,463 @@ async function handleProxy(request) {
   }
 }
 
+
+// ---------- Payment Gateways (Safepay / Easypaisa / JazzCash / PayFast) ----------
+// Config Admin Panel > Gateways se settings key 'gateways_api_key_data' me
+// save hoti hai (api_key naam ki wajah se sirf admin-read; worker service key
+// se parhta hai, secret customer ko kabhi nahi jata).
+//   POST /pay {gateway, amount, userId, email}
+//     -> {redirectUrl} ya {action, fields} (hosted checkout form)
+//   POST/GET /pay/return/<gateway>  customer wapis aata hai, verify + credit
+//   POST /pay/webhook/safepay       Safepay server-to-server notification
+// Payment se pehle deposits table me pending entry banti hai (txn_id = hamara
+// reference). Callback par verify karke wahi entry approved + balance add
+// hota hai. Duplicate callback par dobara balance NAHI milta (pending ->
+// approved sirf ek dafa claim hota hai).
+// NOTE: har gateway ke field naam/hash tareeqa un ke mashhoor standard
+// integration ke mutabiq hai — merchant account banne par apne merchant
+// dashboard ki integration guide se ek dafa confirm kar lein, khaas taur par
+// Easypaisa hashed-request fields aur Safepay webhook signature.
+
+const GATEWAY_LABELS = { safepay: 'Safepay', easypaisa: 'Easypaisa', jazzcash: 'JazzCash', payfast: 'PayFast' };
+const SITE_URL = 'https://al-grow.pages.dev';
+
+async function loadGateways(cfg) {
+  try {
+    const rows = await sb(cfg, 'settings?key=eq.gateways_api_key_data&select=value&limit=1');
+    let raw = rows && rows[0] ? rows[0].value : null;
+    if (typeof raw === 'string') { try { raw = JSON.parse(raw); } catch (e) { raw = null; } }
+    return (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
+  } catch (e) {
+    log('Gateways settings parhna fail:', e.message);
+    return {};
+  }
+}
+
+function gatewayReady(gw, c) {
+  if (!c || !c.enabled || !c.merchantId || !c.secretKey) return false;
+  if ((gw === 'jazzcash' || gw === 'payfast') && !c.extra) return false;
+  return true;
+}
+
+function makePayRef() {
+  return 'AG' + Date.now().toString(36).toUpperCase() +
+    Math.random().toString(36).slice(2, 6).toUpperCase();
+}
+
+function fmtDateTime(d) { // yyyyMMddHHmmss (JazzCash/Easypaisa format)
+  const p = (n) => String(n).padStart(2, '0');
+  return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) +
+    p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+}
+
+async function hmacSha256Hex(key, msg) {
+  const k = await crypto.subtle.importKey('raw', new TextEncoder().encode(key),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(msg));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+// JazzCash secure hash: integritySalt + '&' + tamam pp_ values (key ki
+// alphabetical tartib, khaali aur pp_SecureHash chor kar) '&' se jor kar
+// HMAC-SHA256, uppercase hex.
+async function jazzCashHash(salt, fields) {
+  const vals = Object.keys(fields).sort()
+    .filter((k) => k !== 'pp_SecureHash' && fields[k] !== '' && fields[k] != null)
+    .map((k) => String(fields[k]));
+  return (await hmacSha256Hex(salt, salt + '&' + vals.join('&'))).toUpperCase();
+}
+
+// --- MD5 (PayFast signature ke liye; WebCrypto me MD5 nahi hota) ---
+function md5hex(input) {
+  const S = [7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
+             5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
+             4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
+             6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21];
+  const K = [];
+  for (let i = 0; i < 64; i++) K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296);
+  const bytes = [...new TextEncoder().encode(input)];
+  const bitLen = bytes.length * 8;
+  bytes.push(0x80);
+  while (bytes.length % 64 !== 56) bytes.push(0);
+  for (let i = 0; i < 8; i++) bytes.push(Math.floor(bitLen / Math.pow(2, 8 * i)) % 256);
+  let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+  const rotl = (x, c) => ((x << c) | (x >>> (32 - c))) >>> 0;
+  for (let off = 0; off < bytes.length; off += 64) {
+    const M = [];
+    for (let i = 0; i < 16; i++) {
+      M[i] = (bytes[off + i * 4] | (bytes[off + i * 4 + 1] << 8) |
+              (bytes[off + i * 4 + 2] << 16) | (bytes[off + i * 4 + 3] << 24)) >>> 0;
+    }
+    let A = a0, B = b0, C = c0, D = d0;
+    for (let i = 0; i < 64; i++) {
+      let F, g;
+      if (i < 16) { F = (B & C) | (~B & D); g = i; }
+      else if (i < 32) { F = (D & B) | (~D & C); g = (5 * i + 1) % 16; }
+      else if (i < 48) { F = B ^ C ^ D; g = (3 * i + 5) % 16; }
+      else { F = C ^ (B | ~D); g = (7 * i) % 16; }
+      const tmp = D; D = C; C = B;
+      B = (B + rotl((A + F + K[i] + M[g]) >>> 0, S[i])) >>> 0;
+      A = tmp;
+    }
+    a0 = (a0 + A) >>> 0; b0 = (b0 + B) >>> 0; c0 = (c0 + C) >>> 0; d0 = (d0 + D) >>> 0;
+  }
+  return [a0, b0, c0, d0].map((n) =>
+    [0, 8, 16, 24].map((s) => ((n >>> s) & 0xff).toString(16).padStart(2, '0')).join('')).join('');
+}
+
+// --- AES-128 ECB encrypt (Easypaisa merchantHashedReq ke liye) ---
+// WebCrypto ECB nahi deta, is liye choti si pure-JS implementation.
+const AES_SBOX = (() => {
+  const p = new Uint8Array(256), q = new Uint8Array(256), s = new Uint8Array(256);
+  let x = 1, y = 1;
+  do {
+    x = x ^ ((x << 1) & 0xff) ^ (x & 0x80 ? 0x1b : 0);
+    y ^= (y << 1) & 0xff; y ^= (y << 2) & 0xff; y ^= (y << 4) & 0xff;
+    y &= 0xff; if (y & 0x80) y ^= 0x09;
+    p[x] = y; q[y] = x;
+  } while (x !== 1);
+  for (let i = 0; i < 256; i++) {
+    let v = q[i];
+    s[i] = (v ^ ((v << 1) | (v >>> 7)) ^ ((v << 2) | (v >>> 6)) ^
+            ((v << 3) | (v >>> 5)) ^ ((v << 4) | (v >>> 4)) ^ 0x63) & 0xff;
+  }
+  s[0] = 0x63;
+  return s;
+})();
+function aesEcbEncryptBase64(keyStr, plainStr) {
+  const key = [...new TextEncoder().encode(keyStr)];
+  const keyLen = key.length >= 32 ? 32 : key.length >= 24 ? 24 : 16;
+  while (key.length < keyLen) key.push(0);
+  const Nk = keyLen / 4, Nr = Nk + 6;
+  const w = key.slice(0, keyLen);
+  const RCON = [1,2,4,8,16,32,64,128,27,54,108,216,171,77];
+  for (let i = Nk; i < 4 * (Nr + 1); i++) {
+    let t = w.slice((i - 1) * 4, i * 4);
+    if (i % Nk === 0) {
+      t = [AES_SBOX[t[1]] ^ RCON[i / Nk - 1], AES_SBOX[t[2]], AES_SBOX[t[3]], AES_SBOX[t[0]]];
+    } else if (Nk > 6 && i % Nk === 4) {
+      t = t.map((b) => AES_SBOX[b]);
+    }
+    for (let j = 0; j < 4; j++) w.push(w[(i - Nk) * 4 + j] ^ t[j]);
+  }
+  const xtime = (a) => ((a << 1) ^ (a & 0x80 ? 0x1b : 0)) & 0xff;
+  const mul = (a, b) => { let r = 0; while (b) { if (b & 1) r ^= a; a = xtime(a); b >>= 1; } return r; };
+  function encryptBlock(block) {
+    let s = block.slice();
+    const addRound = (r) => { for (let i = 0; i < 16; i++) s[i] ^= w[r * 16 + i]; };
+    addRound(0);
+    for (let round = 1; round <= Nr; round++) {
+      s = s.map((b) => AES_SBOX[b]);
+      const t = new Array(16);
+      for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) t[c * 4 + r] = s[((c + r) % 4) * 4 + r];
+      s = t;
+      if (round < Nr) {
+        for (let c = 0; c < 4; c++) {
+          const a = s.slice(c * 4, c * 4 + 4);
+          s[c * 4]     = mul(a[0],2) ^ mul(a[1],3) ^ a[2] ^ a[3];
+          s[c * 4 + 1] = a[0] ^ mul(a[1],2) ^ mul(a[2],3) ^ a[3];
+          s[c * 4 + 2] = a[0] ^ a[1] ^ mul(a[2],2) ^ mul(a[3],3);
+          s[c * 4 + 3] = mul(a[0],3) ^ a[1] ^ a[2] ^ mul(a[3],2);
+        }
+      }
+      addRound(round);
+    }
+    return s;
+  }
+  const data = [...new TextEncoder().encode(plainStr)];
+  const pad = 16 - (data.length % 16);
+  for (let i = 0; i < pad; i++) data.push(pad);
+  const out = [];
+  for (let off = 0; off < data.length; off += 16) out.push(...encryptBlock(data.slice(off, off + 16)));
+  let bin = '';
+  out.forEach((b) => { bin += String.fromCharCode(b); });
+  return btoa(bin);
+}
+
+// ---------- Deposit credit (duplicate guard ke saath) ----------
+async function creditGatewayDeposit(cfg, ref, label, paidAmountRs) {
+  const rows = await sb(cfg, 'deposits?txn_id=eq.' + encodeURIComponent(ref) + '&select=*&limit=1');
+  const dep = rows && rows[0];
+  if (!dep) { log(label, 'callback: deposit ref nahi mila:', ref); return false; }
+  if (dep.status === 'approved') { log(label, 'duplicate callback, balance dobara nahi diya:', ref); return true; }
+  if (paidAmountRs != null && Math.abs(Number(paidAmountRs) - Number(dep.amount)) > 0.01) {
+    log(label, 'amount mismatch, credit nahi kiya. Ref:', ref, 'deposit:', dep.amount, 'paid:', paidAmountRs);
+    return false;
+  }
+  // Sirf pending -> approved claim karne wala hi balance dega (race/duplicate guard)
+  const claimed = await sb(cfg, 'deposits?id=eq.' + dep.id + '&status=eq.pending',
+    { method: 'PATCH', body: JSON.stringify({ status: 'approved' }) });
+  if (!claimed || !claimed.length) { log(label, 'deposit pehle hi process ho chuka:', ref); return true; }
+  let credit = Number(dep.amount);
+  try { // Deposit bonus % set ho to wo bhi add (Add Funds card ka wada)
+    const s = await sb(cfg, 'settings?key=eq.deposit_bonus_percent&select=value&limit=1');
+    const pct = parseFloat(s && s[0] && s[0].value) || 0;
+    if (pct > 0) credit += Math.round(Number(dep.amount) * pct) / 100;
+  } catch (e) { /* bonus na mile to asal amount phir bhi milega */ }
+  const prof = await sb(cfg, 'profiles?id=eq.' + dep.user_id + '&select=id,balance&limit=1');
+  if (!prof || !prof[0]) { log(label, 'profile nahi mila, deposit approved magar balance manual add karein:', ref); return false; }
+  await sb(cfg, 'profiles?id=eq.' + dep.user_id,
+    { method: 'PATCH', body: JSON.stringify({ balance: Number(prof[0].balance || 0) + credit }) });
+  log(label, 'payment credit ho gaya. Ref:', ref, 'amount:', dep.amount, 'total credit:', credit);
+  return true;
+}
+
+// ---------- POST /pay — payment session banao ----------
+async function handlePay(request, env) {
+  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
+  if (request.method !== 'POST') return proxyJson({ error: 'Sirf POST allow hai' }, 405);
+  const cfg = getConfig(env);
+  if (cfg.missing.length) return proxyJson({ error: 'Server abhi set nahi hai' }, 500);
+  let body;
+  try { body = await request.json(); } catch (e) { return proxyJson({ error: 'JSON body ghalat hai' }, 400); }
+  const gw = String(body.gateway || '').toLowerCase();
+  const amount = Math.round(parseFloat(body.amount) * 100) / 100;
+  const userId = String(body.userId || '');
+  const email = String(body.email || '');
+  if (!GATEWAY_LABELS[gw]) return proxyJson({ error: 'Gateway sahi nahi hai' }, 400);
+  if (!amount || amount < 50 || amount > 500000) return proxyJson({ error: 'Amount Rs 50 se Rs 500,000 ke darmiyan rakhein' }, 400);
+  if (!/^[0-9a-f-]{36}$/i.test(userId)) return proxyJson({ error: 'Pehle Login karein' }, 400);
+
+  const gateways = await loadGateways(cfg);
+  const c = gateways[gw];
+  if (!gatewayReady(gw, c)) {
+    return proxyJson({ error: GATEWAY_LABELS[gw] + ' gateway abhi set nahi hai — manual number par payment karein ya admin se rabta karein' }, 400);
+  }
+  const prof = await sb(cfg, 'profiles?id=eq.' + userId + '&select=id&limit=1').catch(() => null);
+  if (!prof || !prof[0]) return proxyJson({ error: 'Account nahi mila — dobara Login karein' }, 400);
+
+  const ref = makePayRef();
+  const origin = new URL(request.url).origin;
+  const live = c.mode === 'live';
+  // Pehle pending deposit entry — callback isi ref se pehchane ga
+  await sb(cfg, 'deposits', { method: 'POST', body: JSON.stringify({
+    user_id: userId, amount, method: GATEWAY_LABELS[gw] + ' (Online)', txn_id: ref, status: 'pending',
+  }) });
+
+  try {
+    if (gw === 'safepay') {
+      // Safepay checkout session: amount paisa (smallest unit) me jata hai.
+      // Merchant dashboard se client id / secret aur field naam confirm karein.
+      const apiBase = live ? 'https://api.getsafepay.com' : 'https://sandbox.api.getsafepay.com';
+      const res = await fetch(apiBase + '/order/v1/init', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-sfpy-merchant-secret': c.secretKey },
+        body: JSON.stringify({
+          client: c.merchantId,
+          amount: Math.round(amount * 100),
+          currency: 'PKR',
+          environment: live ? 'production' : 'sandbox',
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      const token = data && data.data && (data.data.token || data.data.tracker);
+      if (!res.ok || !token) throw new Error('Safepay session nahi bana: ' + JSON.stringify(data).slice(0, 200));
+      const checkout = apiBase + '/checkout/pay?env=' + (live ? 'production' : 'sandbox') +
+        '&beacon=' + encodeURIComponent(token) + '&source=custom' +
+        '&order_id=' + encodeURIComponent(ref) +
+        '&redirect_url=' + encodeURIComponent(origin + '/pay/return/safepay?ref=' + ref) +
+        '&cancel_url=' + encodeURIComponent(SITE_URL + '/?pay=failed#funds');
+      return proxyJson({ ok: true, redirectUrl: checkout, ref });
+    }
+
+    if (gw === 'easypaisa') {
+      // Easypaisa hosted checkout form. merchantHashedReq = tamam fields
+      // (alphabetical key=value, '&' se jore) AES/ECB hash key se encrypt.
+      // Exact field set merchant dashboard ki guide se confirm karein.
+      const fields = {
+        storeId: c.merchantId,
+        amount: amount.toFixed(2),
+        postBackURL: origin + '/pay/return/easypaisa',
+        orderRefNum: ref,
+        expiryDate: fmtDateTime(new Date(Date.now() + 60 * 60 * 1000)),
+        autoRedirect: '1',
+        paymentMethod: 'MA_PAYMENT_METHOD',
+        emailAddress: email,
+      };
+      const hashString = Object.keys(fields).sort().map((k) => k + '=' + fields[k]).join('&');
+      fields.merchantHashedReq = aesEcbEncryptBase64(c.secretKey, hashString);
+      const action = live
+        ? 'https://easypay.easypaisa.com.pk/easypay/Index.jsf'
+        : 'https://easypaystg.easypaisa.com.pk/easypay/Index.jsf';
+      return proxyJson({ ok: true, action, fields, ref });
+    }
+
+    if (gw === 'jazzcash') {
+      const now = new Date();
+      const fields = {
+        pp_Version: '1.1',
+        pp_TxnType: 'MWALLET',
+        pp_Language: 'EN',
+        pp_MerchantID: c.merchantId,
+        pp_Password: c.extra,
+        pp_TxnRefNo: ref,
+        pp_Amount: String(Math.round(amount * 100)), // paisa
+        pp_TxnCurrency: 'PKR',
+        pp_TxnDateTime: fmtDateTime(now),
+        pp_BillReference: 'AlGrowDeposit',
+        pp_Description: 'Al-Grow balance deposit ' + ref,
+        pp_TxnExpiryDateTime: fmtDateTime(new Date(now.getTime() + 60 * 60 * 1000)),
+        pp_ReturnURL: origin + '/pay/return/jazzcash',
+        ppmpf_1: email,
+      };
+      fields.pp_SecureHash = await jazzCashHash(c.secretKey, fields);
+      const action = live
+        ? 'https://payments.jazzcash.com.pk/CustomerPortal/transactionmanagement/merchantform/'
+        : 'https://sandbox.jazzcash.com.pk/CustomerPortal/transactionmanagement/merchantform/';
+      return proxyJson({ ok: true, action, fields, ref });
+    }
+
+    if (gw === 'payfast') {
+      // PayFast: pehle access token, phir PostTransaction form.
+      // SIGNATURE = MD5(merchant_id:merchant_name:txnamt:basket_id) —
+      // merchant dashboard ki guide se confirm karein.
+      const base = live ? 'https://ipg1.apps.net.pk' : 'https://ipguat.apps.net.pk';
+      const tokenRes = await fetch(base + '/Ecommerce/api/Transaction/GetAccessToken', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          merchant_id: c.merchantId, secured_key: c.secretKey,
+          basket_id: ref, amount: amount.toFixed(2), currency_code: 'PKR',
+        }).toString(),
+      });
+      const tokenData = await tokenRes.json().catch(() => null);
+      const token = tokenData && (tokenData.ACCESS_TOKEN || tokenData.access_token);
+      if (!tokenRes.ok || !token) throw new Error('PayFast token nahi mila: ' + JSON.stringify(tokenData).slice(0, 200));
+      const fields = {
+        MERCHANT_ID: c.merchantId,
+        MERCHANT_NAME: c.extra,
+        TOKEN: token,
+        PROCCODE: '00',
+        TXNAMT: amount.toFixed(2),
+        CUSTOMER_MOBILE_NO: '',
+        CUSTOMER_EMAIL_ADDRESS: email,
+        SIGNATURE: md5hex(c.merchantId + ':' + c.extra + ':' + amount.toFixed(2) + ':' + ref),
+        VERSION: 'MERCHANT-CART-0.1',
+        TXNDESC: 'Al-Grow balance deposit ' + ref,
+        SUCCESS_URL: origin + '/pay/return/payfast',
+        FAILURE_URL: origin + '/pay/return/payfast',
+        BASKET_ID: ref,
+        ORDER_DATE: new Date().toISOString().slice(0, 10),
+        CHECKOUT_URL: origin + '/pay/return/payfast',
+      };
+      return proxyJson({ ok: true, action: base + '/Ecommerce/api/Transaction/PostTransaction', fields, ref });
+    }
+  } catch (e) {
+    // Session na bane to pending entry rejected kar do taake admin confuse na ho
+    await sb(cfg, 'deposits?txn_id=eq.' + encodeURIComponent(ref) + '&status=eq.pending',
+      { method: 'PATCH', body: JSON.stringify({ status: 'rejected' }) }).catch(() => {});
+    log(GATEWAY_LABELS[gw], 'session fail:', e.message);
+    return proxyJson({ error: GATEWAY_LABELS[gw] + ' payment shuru nahi hui — thodi dair baad koshish karein ya manual number use karein' }, 502);
+  }
+  return proxyJson({ error: 'Gateway sahi nahi hai' }, 400);
+}
+
+// ---------- Callback / return — verify karke credit ----------
+function payRedirect(ok) {
+  return Response.redirect(SITE_URL + '/?pay=' + (ok ? 'success' : 'failed') + '#funds', 302);
+}
+
+async function readCallbackParams(request) {
+  const url = new URL(request.url);
+  const params = {};
+  url.searchParams.forEach((v, k) => { params[k] = v; });
+  if (request.method === 'POST') {
+    const ct = request.headers.get('content-type') || '';
+    try {
+      if (ct.includes('application/json')) {
+        Object.assign(params, await request.json());
+      } else {
+        const form = await request.formData();
+        form.forEach((v, k) => { params[k] = String(v); });
+      }
+    } catch (e) { /* khaali body */ }
+  }
+  return params;
+}
+
+async function handlePayReturn(request, env, gw) {
+  const cfg = getConfig(env);
+  if (cfg.missing.length) return payRedirect(false);
+  const p = await readCallbackParams(request);
+  const gateways = await loadGateways(cfg);
+  const c = gateways[gw] || {};
+  try {
+    if (gw === 'jazzcash') {
+      const ref = p.pp_TxnRefNo || '';
+      const expected = c.secretKey ? await jazzCashHash(c.secretKey, p) : '';
+      const hashOk = expected && String(p.pp_SecureHash || '').toUpperCase() === expected;
+      if (!hashOk) { log('JazzCash callback hash match nahi, credit nahi kiya:', ref); return payRedirect(false); }
+      if (String(p.pp_ResponseCode) !== '000') return payRedirect(false);
+      const ok = await creditGatewayDeposit(cfg, ref, 'JazzCash', parseFloat(p.pp_Amount) / 100);
+      return payRedirect(ok);
+    }
+    if (gw === 'payfast') {
+      const ref = p.basket_id || p.BASKET_ID || '';
+      if (String(p.err_code) !== '000') return payRedirect(false);
+      const paid = p.transaction_amount != null ? parseFloat(p.transaction_amount) : null;
+      const ok = await creditGatewayDeposit(cfg, ref, 'PayFast', paid);
+      return payRedirect(ok);
+    }
+    if (gw === 'easypaisa') {
+      const ref = p.orderRefNum || p.orderRefNumber || '';
+      const status = String(p.status || p.transactionStatus || p.responseCode || '').toUpperCase();
+      // Easypaisa postBack par aksar sirf auth_token aata hai aur asal
+      // verification transaction-inquiry API se hoti hai — merchant guide
+      // se confirm karke yahan inquiry lagayen. Tab tak sirf wazeh success
+      // status par credit hoga, andaze par nahi.
+      if (['0000', 'SUCCESS', 'PAID', 'COMPLETED'].includes(status)) {
+        const paid = p.amount != null ? parseFloat(p.amount) : null;
+        const ok = await creditGatewayDeposit(cfg, ref, 'Easypaisa', paid);
+        return payRedirect(ok);
+      }
+      log('Easypaisa callback par wazeh success status nahi mila (auth_token/inquiry confirm karein):', ref, status || '(status khaali)');
+      return payRedirect(false);
+    }
+    if (gw === 'safepay') {
+      // Asal credit Safepay webhook se hota hai; return sirf customer ko
+      // wapis panel par lata hai (balance chand second me add ho jata hai).
+      return payRedirect(true);
+    }
+  } catch (e) {
+    log(GATEWAY_LABELS[gw] || gw, 'callback error:', e.message);
+  }
+  return payRedirect(false);
+}
+
+async function handleSafepayWebhook(request, env) {
+  const cfg = getConfig(env);
+  if (cfg.missing.length) return proxyJson({ error: 'not set' }, 500);
+  const raw = await request.text();
+  let data = {};
+  try { data = JSON.parse(raw); } catch (e) { return proxyJson({ error: 'bad json' }, 400); }
+  const gateways = await loadGateways(cfg);
+  const c = gateways.safepay || {};
+  // Signature: HMAC-SHA256(secret, raw body) hex, header x-sfpy-signature.
+  // Merchant dashboard/webhook docs se exact tareeqa confirm karein.
+  const sig = request.headers.get('x-sfpy-signature') || '';
+  if (c.secretKey) {
+    const expected = await hmacSha256Hex(c.secretKey, raw);
+    if (!sig || sig.toLowerCase() !== expected) {
+      log('Safepay webhook signature match nahi, credit nahi kiya');
+      return proxyJson({ error: 'bad signature' }, 401);
+    }
+  }
+  const d = data.data || data;
+  const ref = d.order_id || (d.metadata && d.metadata.order_id) || '';
+  const state = String(d.state || d.status || '').toUpperCase();
+  const success = ['TRACKER_ENDED', 'SUCCESS', 'SUCCEEDED', 'PAID', 'COMPLETED'].includes(state) ||
+    String(data.type || '').toLowerCase().includes('payment.succeeded');
+  if (!ref || !success) {
+    log('Safepay webhook: success state nahi, ignore. ref:', ref, 'state:', state);
+    return proxyJson({ ok: true, ignored: true });
+  }
+  const paid = d.amount != null ? parseFloat(d.amount) / 100 : null; // paisa -> Rs
+  const ok = await creditGatewayDeposit(cfg, ref, 'Safepay', paid);
+  return proxyJson({ ok });
+}
+
+
 export default {
   // Cron trigger — har minute
   async scheduled(event, env, ctx) {
@@ -375,6 +832,17 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === '/proxy') {
       return handleProxy(request);
+    }
+    if (url.pathname === '/pay') {
+      return handlePay(request, env);
+    }
+    if (url.pathname === '/pay/webhook/safepay') {
+      return handleSafepayWebhook(request, env);
+    }
+    if (url.pathname.startsWith('/pay/return/')) {
+      const gw = url.pathname.split('/')[3] || '';
+      if (GATEWAY_LABELS[gw]) return handlePayReturn(request, env, gw);
+      return new Response('Not found', { status: 404 });
     }
     if (url.pathname === '/' || url.pathname === '/health') {
       const cfg = getConfig(env);
