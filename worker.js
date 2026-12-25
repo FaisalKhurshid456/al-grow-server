@@ -82,6 +82,29 @@ async function noteError(cfg, state, orderId, message) {
 function slugify(v) {
   return String(v || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 }
+// Provider naam normal karo: 'Techsmm.com' / 'www.techsmm.com' / 'TechSMM'
+// teeno ek hi provider hain. Pehle slug mismatch ki wajah se TechSMM ki
+// 539 services daily rate-refresh se bahar reh jati thin (dead service
+// band nahi hoti thi, order us par ja kar fail hota rehta tha).
+function providerSlug(v) {
+  return slugify(v).replace(/^www-/, '').replace(/-(com|net|org|io|pk|co|in|bd)$/, '');
+}
+function dispatchHint(message) {
+  const m = String(message || '').toLowerCase();
+  if (/balance|insufficient|fund|not enough|low balance/.test(m))
+    return 'Provider balance kam lag raha hai — Admin > Providers me balance check karke top-up karein, order khud chala jayega.';
+  if (/api key|invalid key|unauthorized|authentication|incorrect key/.test(m))
+    return 'Provider API key ghalat/expire lag rahi hai — Admin > Providers me sahi key save karein.';
+  if (/service.*(not found|invalid|disabled|not exist)|invalid service/.test(m))
+    return 'Ye service provider par band/ghayab hai — Admin > Services me isay delete karke dobara import karein, customer ko doosri service dein ya refund karein.';
+  if (/link|url|username|invalid.*(quantity|link)|quantity.*(min|max|less|more)/.test(m))
+    return 'Link ya quantity provider ko qabool nahi — customer se sahi public link / sahi quantity lein.';
+  if (/provider_service_id set nahi/.test(m))
+    return 'Service provider se judi nahi hai — Admin > Providers se services dobara import karein.';
+  if (/api url\/key nahi mili/.test(m))
+    return 'Provider Admin > Providers me add nahi hai — naam, API URL aur key save karein.';
+  return 'Provider ne order qabool nahi kiya — Admin > Providers me balance check karein, masla rahe to provider support ko order ki tafseel bhejein.';
+}
 
 async function loadProviders(cfg, state) {
   if (state.providers !== undefined) return state.providers;
@@ -110,14 +133,14 @@ async function loadProviders(cfg, state) {
 // match, URL host se bhi). Na mile to env PROVIDER_* fallback.
 async function resolveProvider(cfg, state, providerName) {
   const providers = await loadProviders(cfg, state);
-  const want = slugify(providerName);
+  const want = providerSlug(providerName);
   if (want) {
-    const hit = providers.find((p) => slugify(p.name) === want)
+    const hit = providers.find((p) => providerSlug(p.name) === want)
       || providers.find((p) => {
-        try { return slugify(new URL(p.url).hostname.replace(/^www\./, '').split('.')[0]) === want; }
+        try { return providerSlug(new URL(p.url).hostname) === want; }
         catch (e) { return false; }
       })
-      || providers.find((p) => slugify(p.name).includes(want) || want.includes(slugify(p.name)));
+      || providers.find((p) => providerSlug(p.name).includes(want) || want.includes(providerSlug(p.name)));
     if (hit) return { ...hit, source: 'settings' };
   }
   if (cfg.PROVIDER_API_URL && cfg.PROVIDER_API_KEY) {
@@ -147,11 +170,23 @@ async function providerCall(cfg, params, provider) {
 
 // ---------- Pending orders provider ko bhejo ----------
 async function sendPendingOrders(cfg, state) {
+  state.dispatch = { pending: 0, attempted: 0, sent: 0, failed: 0, errors: [] };
   const orders = await sb(cfg,
     'orders?status=eq.pending&provider_order_id=is.null&service_id=neq.child-panel&order=created_at.asc&limit=20' +
     '&select=id,service_id,service_name,link,quantity'
   );
+  state.dispatch.pending = (orders || []).length;
   for (const order of orders || []) {
+    state.dispatch.attempted++;
+    const failOrder = async (message, providerName) => {
+      state.dispatch.failed++;
+      state.dispatch.errors.push({
+        order: order.id, service_id: order.service_id,
+        provider: providerName || '', error: String(message).slice(0, 300),
+        hint: dispatchHint(message), at: new Date().toISOString(),
+      });
+      await noteError(cfg, state, order.id, message);
+    };
     // Service ki provider_service_id services table se lo
     let providerServiceId = null;
     let serviceProvider = '';
@@ -165,20 +200,20 @@ async function sendPendingOrders(cfg, state) {
         serviceProvider = rows[0].provider || '';
       }
     } catch (e) {
-      await noteError(cfg, state, order.id, 'Service lookup fail: ' + e.message);
+      await failOrder('Service lookup fail: ' + e.message, serviceProvider);
       continue;
     }
     if (!providerServiceId) {
-      await noteError(cfg, state, order.id,
+      await failOrder(
         'Service "' + order.service_id + '" ki provider_service_id set nahi hai. ' +
-        'Admin Panel > Services me is service ko provider ki asal service ID se joren, phir order khud chala jayega.');
+        'Admin Panel > Services me is service ko provider ki asal service ID se joren, phir order khud chala jayega.', serviceProvider);
       continue;
     }
     const provider = await resolveProvider(cfg, state, serviceProvider);
     if (!provider) {
-      await noteError(cfg, state, order.id,
+      await failOrder(
         'Provider "' + (serviceProvider || '(naam nahi)') + '" ki API URL/key nahi mili. ' +
-        'Admin Panel > Providers me ye provider add karein, phir order khud chala jayega.');
+        'Admin Panel > Providers me ye provider add karein, phir order khud chala jayega.', serviceProvider);
       continue;
     }
 
@@ -191,7 +226,7 @@ async function sendPendingOrders(cfg, state) {
         { method: 'PATCH', body: JSON.stringify({ status: 'processing' }) }
       );
     } catch (e) {
-      await noteError(cfg, state, order.id, 'Claim fail: ' + e.message);
+      await failOrder('Claim fail: ' + e.message, serviceProvider);
       continue;
     }
     if (!claimed || !claimed.length) continue; // kisi aur ne le liya
@@ -222,7 +257,7 @@ async function sendPendingOrders(cfg, state) {
           });
         } else throw e;
       });
-      state.sentTotal++;
+      state.sentTotal++; state.dispatch.sent++;
       log('Order #' + order.id + ' provider "' + (provider.name || provider.url) + '" (' + provider.source + ') ko chala gaya, provider order id:', providerOrderId);
     } catch (e) {
       // Fail: status wapis pending taake agle minute dobara koshish ho.
@@ -232,7 +267,7 @@ async function sendPendingOrders(cfg, state) {
           body: JSON.stringify({ status: 'pending' }),
         });
       } catch (e2) { log('Order #' + order.id + ' pending wapis karna fail:', e2.message); }
-      await noteError(cfg, state, order.id, e.message);
+      await failOrder(e.message, provider.name || serviceProvider);
     }
   }
 }
@@ -380,7 +415,7 @@ async function refreshProviderRatesDaily(cfg, state) {
     if (!Array.isArray(raw)) { lines.push(p.name + ': services list nahi mili'); continue; }
     const byId = {};
     raw.forEach((s) => { byId[String(s.service)] = s; });
-    const rows = mine.filter((r) => slugify(r.provider) === slugify(p.name) &&
+    const rows = mine.filter((r) => providerSlug(r.provider) === providerSlug(p.name) &&
       String(r.provider_service_id || '').trim() !== '');
     const ups = [];
     rows.forEach((r) => {
@@ -443,6 +478,31 @@ async function refundCancelledOrder(cfg, state, order) {
   return true;
 }
 
+// Aakhri dispatch report admin-only settings key me save karo taake Admin
+// Orders/Dashboard me pending order ki ASAL wajah nazar aye. Pehle error
+// sirf worker log / provider_error column me jata tha aur admin ko kuch
+// nazar nahi aata tha — customer kehta tha order place nahi hua, wajah
+// kisi ko maloom nahi hoti thi. Key me 'api_key' hai is liye RLS se ye
+// sirf admin ko milti hai, customer ko provider ka naam nahi dikhta.
+async function saveDispatchReport(cfg, state) {
+  const d = state.dispatch;
+  if (!d || (!d.pending && !d.sent)) return;
+  const report = {
+    at: new Date().toISOString(), pending: d.pending, attempted: d.attempted,
+    sent: d.sent, failed: d.failed, errors: d.errors.slice(0, 20),
+  };
+  try {
+    const st = await loadSettingsMap(cfg, state);
+    let prev = null;
+    try { prev = JSON.parse(st.dispatch_report_api_key_data || 'null'); } catch (e) { prev = null; }
+    const sig = (r) => r ? [r.pending, r.sent, r.failed,
+      (r.errors || []).map((x) => x.order + ':' + x.error).join('|')].join('/') : '';
+    if (sig(prev) === sig(report)) return; // wahi haal hai, har minute likhne ki zaroorat nahi
+    await saveSetting(cfg, state, 'dispatch_report_api_key_data', JSON.stringify(report));
+    log('Dispatch report save:', 'pending', d.pending, 'sent', d.sent, 'failed', d.failed);
+  } catch (e) { log('Dispatch report save fail:', e.message); }
+}
+
 async function runOnce(env) {
   const cfg = getConfig(env);
   const state = { errorColumnKnown: null, sentTotal: 0 };
@@ -451,12 +511,15 @@ async function runOnce(env) {
     return { ok: false, missing: cfg.missing, sentTotal: 0 };
   }
   await sendPendingOrders(cfg, state);
+  try { await saveDispatchReport(cfg, state); } catch (e) { log('Dispatch report fail:', e.message); }
   await checkProcessingOrders(cfg, state);
   // Har ghante provider balance alert, rozana rates taaza (andar time check hai)
   try { await checkProviderBalancesHourly(cfg, state); } catch (e) { log('Provider balance hourly fail:', e.message); }
   try { await refreshProviderRatesDaily(cfg, state); } catch (e) { log('Rates daily refresh fail:', e.message); }
   try { await weeklyBackupNote(cfg, state); } catch (e) { log('Backup note fail:', e.message); }
-  return { ok: true, sentTotal: state.sentTotal, time: new Date().toISOString() };
+  const d = state.dispatch || { pending: 0, attempted: 0, sent: 0, failed: 0 };
+  return { ok: true, sentTotal: state.sentTotal, pending: d.pending,
+    attempted: d.attempted, failed: d.failed, time: new Date().toISOString() };
 }
 
 // ---------- Provider API proxy (admin panel ke liye, CORS bypass) ----------
