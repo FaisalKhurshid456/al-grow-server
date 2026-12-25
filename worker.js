@@ -328,6 +328,157 @@ async function checkProcessingOrders(cfg, state) {
   }
 }
 
+
+// ---------- Processing orders: provider ko speedup request ----------
+// Kuch providers API me action=speedup support karte hain (standard v2 ka
+// hissa nahi hai). Jo provider support na kare, use 24 ghante yaad rakhte
+// hain taake har ghante spam na ho. Har order par 1 ghante ka cooldown hai
+// (auto + manual dono par) — duplicate request nahi jayegi.
+// Record admin-only settings key me hai (api_key naam = customer ko nahi dikhta).
+const SPEEDUP_COOLDOWN_MS = 60 * 60 * 1000;
+const SPEEDUP_UNSUPPORTED_MS = 24 * 60 * 60 * 1000;
+
+async function loadSpeedupLog(cfg, state) {
+  if (state.speedupLog !== undefined) return state.speedupLog;
+  const st = await loadSettingsMap(cfg, state);
+  const logData = parseJsonSetting(st.speedup_log_api_key_data, {});
+  if (!logData.orders || typeof logData.orders !== 'object') logData.orders = {};
+  if (!logData.unsupported || typeof logData.unsupported !== 'object') logData.unsupported = {};
+  const now = Date.now();
+  Object.keys(logData.orders).forEach((k) => {
+    if (now - (Date.parse((logData.orders[k] || {}).at || '') || 0) > 7 * 24 * 3600 * 1000) delete logData.orders[k];
+  });
+  Object.keys(logData.unsupported).forEach((k) => {
+    if (now - (Date.parse((logData.unsupported[k] || {}).at || '') || 0) > SPEEDUP_UNSUPPORTED_MS) delete logData.unsupported[k];
+  });
+  state.speedupLog = logData;
+  return logData;
+}
+async function saveSpeedupLog(cfg, state) {
+  await saveSetting(cfg, state, 'speedup_log_api_key_data', JSON.stringify(state.speedupLog));
+}
+
+async function requestSpeedup(cfg, state, order, by) {
+  if (!order || !order.provider_order_id) {
+    return { ok: false, error: 'Ye order abhi aage nahi gaya — thori dair baad speedup karein' };
+  }
+  const logData = await loadSpeedupLog(cfg, state);
+  const prev = logData.orders[String(order.id)];
+  const prevAt = prev ? (Date.parse(prev.at || '') || 0) : 0;
+  if (prevAt && Date.now() - prevAt < SPEEDUP_COOLDOWN_MS) {
+    const mins = Math.max(1, Math.ceil((SPEEDUP_COOLDOWN_MS - (Date.now() - prevAt)) / 60000));
+    return { ok: false, cooldown: true, retryAfterMin: mins,
+      error: 'Order #' + order.id + ' ki speedup request pehle bheji ja chuki hai — dobara ' + mins + ' minute baad bheji ja sakegi' };
+  }
+  let serviceProvider = '';
+  try {
+    const rows = await sb(cfg, 'services?id=eq.' + encodeURIComponent(order.service_id) + '&select=provider&limit=1');
+    if (rows && rows[0]) serviceProvider = rows[0].provider || '';
+  } catch (e) { /* provider naam na mile to env fallback */ }
+  const provider = await resolveProvider(cfg, state, serviceProvider);
+  if (!provider) return { ok: false, error: 'Speedup request nahi bheji ja saki — support se rabta karein' };
+  const pSlug = providerSlug(provider.name || serviceProvider || provider.url);
+  const unsup = logData.unsupported[pSlug];
+  if (unsup && Date.now() - (Date.parse(unsup.at || '') || 0) < SPEEDUP_UNSUPPORTED_MS) {
+    return { ok: false, unsupported: true,
+      error: 'Is order par speedup ki sahulat mojood nahi hai — order apni raftaar se chal raha hai, fikar na karein' };
+  }
+  // Claim pehle likho taake do run/button ek saath duplicate na bhej dein
+  logData.orders[String(order.id)] = { at: new Date().toISOString(), by: by || 'auto', status: 'sending', provider: provider.name || serviceProvider };
+  await saveSpeedupLog(cfg, state);
+  try {
+    const data = await providerCall(cfg, {
+      action: 'speedup',
+      order: String(order.provider_order_id),
+      orders: String(order.provider_order_id),
+    }, provider);
+    logData.orders[String(order.id)] = { at: new Date().toISOString(), by: by || 'auto', status: 'sent',
+      provider: provider.name || serviceProvider, result: JSON.stringify(data).slice(0, 200) };
+    await saveSpeedupLog(cfg, state);
+    log('Order #' + order.id + ' speedup request gayi (' + (by || 'auto') + '), provider order:', order.provider_order_id);
+    return { ok: true, message: '⚡ Order #' + order.id + ' ki speedup request bhej di gayi hai — jald mukammal hone ki koshish hogi' };
+  } catch (e) {
+    const unsupported = /invalid action|unknown action|action.*(not|invalid|unknown)|not support|unsupported|speedup|speed up/i.test(e.message) &&
+      !/order.*(not found|invalid)/i.test(e.message);
+    logData.orders[String(order.id)] = { at: new Date().toISOString(), by: by || 'auto',
+      status: unsupported ? 'unsupported' : 'failed', provider: provider.name || serviceProvider,
+      error: String(e.message).slice(0, 200) };
+    if (unsupported) logData.unsupported[pSlug] = { at: new Date().toISOString(), error: String(e.message).slice(0, 200) };
+    await saveSpeedupLog(cfg, state);
+    log('Order #' + order.id + ' speedup fail:', e.message);
+    if (unsupported) return { ok: false, unsupported: true,
+      error: 'Is order par speedup ki sahulat mojood nahi hai — order apni raftaar se chal raha hai, fikar na karein' };
+    return { ok: false, error: 'Speedup request abhi nahi bheji ja saki — kuch dair baad dobara try karein' };
+  }
+}
+
+// Har ghante: tamam processing orders par speedup request (cooldown andar hai)
+async function speedupProcessingHourly(cfg, state) {
+  const st = await loadSettingsMap(cfg, state);
+  const report = { at: new Date().toISOString(), checked: 0, sent: 0, cooldown: 0, unsupported: 0, failed: 0 };
+  state.speedup = report;
+  if (!featOnW(st, 'feat_speedup')) return report;
+  const logData = await loadSpeedupLog(cfg, state);
+  const lastAuto = Date.parse(logData.last_auto_at || '') || 0;
+  if (Date.now() - lastAuto < 55 * 60 * 1000) return report; // ghante me ek dafa
+  logData.last_auto_at = new Date().toISOString();
+  await saveSpeedupLog(cfg, state);
+  const orders = await sb(cfg,
+    'orders?status=eq.processing&provider_order_id=not.is.null&order=created_at.asc&limit=20' +
+    '&select=id,service_id,provider_order_id,user_id');
+  for (const order of orders || []) {
+    report.checked++;
+    try {
+      const r = await requestSpeedup(cfg, state, order, 'auto');
+      if (r.ok) report.sent++;
+      else if (r.cooldown) report.cooldown++;
+      else if (r.unsupported) report.unsupported++;
+      else report.failed++;
+    } catch (e) { report.failed++; log('Auto speedup order #' + order.id + ' fail:', e.message); }
+  }
+  if (report.checked) log('Auto speedup:', JSON.stringify(report));
+  return report;
+}
+
+// POST /speedup {orderId} + Bearer token — customer apne order par, admin kisi par bhi
+async function handleSpeedup(request, env) {
+  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
+  if (request.method !== 'POST') return proxyJson({ ok: false, error: 'POST karein' }, 405);
+  const cfg = getConfig(env);
+  if (cfg.missing.length) return proxyJson({ ok: false, error: 'Server set nahi hai — kuch dair baad dobara try karein' }, 500);
+  const token = (request.headers.get('authorization') || '').replace(/^Bearer\s+/i, '').trim();
+  if (!token) return proxyJson({ ok: false, error: 'Pehle Login karein' }, 401);
+  let body;
+  try { body = await request.json(); } catch (e) { return proxyJson({ ok: false, error: 'Data ghalat hai — dobara try karein' }, 400); }
+  const oid = parseInt(body.orderId || body.order_id || body.id, 10);
+  if (!oid) return proxyJson({ ok: false, error: 'Order number theek nahi hai' }, 400);
+  try {
+    const userRes = await fetch(cfg.SUPABASE_URL + '/auth/v1/user', {
+      headers: { apikey: cfg.SUPABASE_SERVICE_KEY, Authorization: 'Bearer ' + token },
+    });
+    if (!userRes.ok) return proxyJson({ ok: false, error: 'Login khatam ho gaya — dobara login karein' }, 401);
+    const user = await userRes.json();
+    if (!user || !user.id) return proxyJson({ ok: false, error: 'Login khatam ho gaya — dobara login karein' }, 401);
+    const profRows = await sb(cfg, 'profiles?id=eq.' + encodeURIComponent(user.id) + '&select=id,is_admin,blocked&limit=1');
+    const prof = profRows && profRows[0];
+    if (prof && prof.blocked) return proxyJson({ ok: false, error: 'Aap ka account band hai — support se rabta karein' }, 403);
+    const rows = await sb(cfg, 'orders?id=eq.' + oid + '&select=id,service_id,provider_order_id,user_id,status&limit=1');
+    const order = rows && rows[0];
+    if (!order) return proxyJson({ ok: false, error: 'Order nahi mila' }, 404);
+    const isAdmin = !!(prof && prof.is_admin);
+    if (!isAdmin && order.user_id !== user.id) return proxyJson({ ok: false, error: 'Ye order aap ka nahi hai' }, 403);
+    if (order.status !== 'processing') {
+      return proxyJson({ ok: false, error: 'Speedup sirf processing order par hoti hai — is order ka status: ' + order.status }, 400);
+    }
+    const state = { errorColumnKnown: null, sentTotal: 0 };
+    const r = await requestSpeedup(cfg, state, order, isAdmin ? 'admin' : 'customer');
+    return proxyJson(r, r.ok ? 200 : (r.cooldown ? 429 : 400));
+  } catch (e) {
+    log('Speedup endpoint error:', e.message);
+    return proxyJson({ ok: false, error: 'Speedup request nahi bheji ja saki — kuch dair baad dobara try karein' }, 500);
+  }
+}
+
 // ---------- NAYE FEATURES: settings, provider balance alert, rates fresh ----------
 // Settings table se tamam settings parho (service key, admin-only keys समेत)
 async function loadSettingsMap(cfg, state) {
@@ -519,9 +670,10 @@ async function runOnce(env) {
   try { await weeklyBackupNote(cfg, state); } catch (e) { log('Backup note fail:', e.message); }
   try { await checkDepositReminders(cfg, state); } catch (e) { log('Deposit reminder fail:', e.message); }
   try { await sweepDuplicateDeposits(cfg, state); } catch (e) { log('Duplicate deposit sweep fail:', e.message); }
+  try { await speedupProcessingHourly(cfg, state); } catch (e) { log('Auto speedup fail:', e.message); }
   const d = state.dispatch || { pending: 0, attempted: 0, sent: 0, failed: 0 };
   return { ok: true, sentTotal: state.sentTotal, pending: d.pending,
-    attempted: d.attempted, failed: d.failed, reminder: state.reminder || null, dupDeposits: state.dupDeposits || null, time: new Date().toISOString() };
+    attempted: d.attempted, failed: d.failed, reminder: state.reminder || null, dupDeposits: state.dupDeposits || null, speedup: state.speedup || null, time: new Date().toISOString() };
 }
 
 // ---------- Provider API proxy (admin panel ke liye, CORS bypass) ----------
@@ -530,7 +682,7 @@ async function runOnce(env) {
 // Worker provider ko form POST karke us ka JSON wapis kar deta hai.
 // Mehfooz hudood: sirf https apiUrl, sirf services/balance/status/refill/
 // cancel actions. 'add' (order) yahan se NAHI — order sirf cron bhejta hai.
-const PROXY_ALLOWED_ACTIONS = ['services', 'balance', 'status', 'refill', 'cancel'];
+const PROXY_ALLOWED_ACTIONS = ['services', 'balance', 'status', 'refill', 'cancel', 'speedup'];
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
@@ -1581,6 +1733,9 @@ export default {
     }
     if (url.pathname === '/review') {
       return handleReview(request, env);
+    }
+    if (url.pathname === '/speedup') {
+      return handleSpeedup(request, env);
     }
     if (url.pathname === '/placeorder') {
       return handlePlaceOrder(request, env);
