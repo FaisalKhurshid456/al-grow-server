@@ -518,9 +518,10 @@ async function runOnce(env) {
   try { await refreshProviderRatesDaily(cfg, state); } catch (e) { log('Rates daily refresh fail:', e.message); }
   try { await weeklyBackupNote(cfg, state); } catch (e) { log('Backup note fail:', e.message); }
   try { await checkDepositReminders(cfg, state); } catch (e) { log('Deposit reminder fail:', e.message); }
+  try { await sweepDuplicateDeposits(cfg, state); } catch (e) { log('Duplicate deposit sweep fail:', e.message); }
   const d = state.dispatch || { pending: 0, attempted: 0, sent: 0, failed: 0 };
   return { ok: true, sentTotal: state.sentTotal, pending: d.pending,
-    attempted: d.attempted, failed: d.failed, reminder: state.reminder || null, time: new Date().toISOString() };
+    attempted: d.attempted, failed: d.failed, reminder: state.reminder || null, dupDeposits: state.dupDeposits || null, time: new Date().toISOString() };
 }
 
 // ---------- Provider API proxy (admin panel ke liye, CORS bypass) ----------
@@ -1444,6 +1445,114 @@ async function handleTestEmail(request, env) {
   }
 }
 
+
+// ---------- Duplicate Transaction ID guard ----------
+// Ek Transaction ID sirf EK dafa balance de sakta hai. Dusri request
+// (chahe wohi customer ho ya koi aur) auto-reject + warning. Rejected
+// record duplicate nahi rokta (pehli request reject hui ho to sahi
+// dobara bhejna jaiz hai); pending/approved record rokta hai.
+const DUP_TXN_WARNING = '🚨 Ye Transaction ID pehle istemal ho chuka hai — dusri deposit request auto-reject kar di gayi hai. Ek hi Transaction ID se dobara balance lene (doubling) ki koshish par account block ho sakta hai aur balance bhi zaya ho sakta hai. Agar ye ghalti se hua hai to sahi nayi Transaction ID dein, warna support se rabta karein.';
+function normTxnId(v) {
+  return String(v || '').split(/[|•]/)[0].toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+async function fetchAllDeposits(cfg) {
+  const all = [];
+  for (let off = 0; off < 10000; off += 1000) {
+    const rows = await sb(cfg, 'deposits?select=id,user_id,amount,method,txn_id,status,created_at&order=id.asc&limit=1000&offset=' + off);
+    if (!rows || !rows.length) break;
+    all.push(...rows);
+    if (rows.length < 1000) break;
+  }
+  return all;
+}
+function findDupDeposit(deposits, norm, excludeId) {
+  if (!norm || norm.length < 6) return null;
+  return deposits.find(d => d.id !== excludeId &&
+    (d.status === 'pending' || d.status === 'approved') &&
+    normTxnId(d.txn_id) === norm) || null;
+}
+async function handleDepositSubmit(request, env) {
+  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
+  if (request.method !== 'POST') return proxyJson({ ok: false, error: 'POST karein' }, 405);
+  const cfg = getConfig(env);
+  if (cfg.missing.length) return proxyJson({ ok: false, error: 'Server set nahi hai — kuch dair baad dobara try karein' }, 500);
+  const token = (request.headers.get('authorization') || '').replace(/^Bearer\s+/i, '').trim();
+  if (!token) return proxyJson({ ok: false, error: 'Pehle Login karein' }, 401);
+  let body;
+  try { body = await request.json(); } catch (e) { return proxyJson({ ok: false, error: 'Data ghalat hai — dobara try karein' }, 400); }
+  const amt = Number(body.amount);
+  const trx = String(body.txn_id || '').trim().slice(0, 120);
+  const method = String(body.method || '').trim().slice(0, 40) || 'Manual';
+  const shot = String(body.screenshot || '').trim().slice(0, 500);
+  if (!(amt > 0) || amt > 10000000) return proxyJson({ ok: false, error: 'Amount sahi likhein' }, 400);
+  if (!trx) return proxyJson({ ok: false, error: 'Transaction ID likhein' }, 400);
+  if (shot && !/^https?:\/\//i.test(shot)) return proxyJson({ ok: false, error: 'Screenshot ka link sahi dein (https:// se shuru ho)' }, 400);
+  try {
+    const userRes = await fetch(cfg.SUPABASE_URL + '/auth/v1/user', {
+      headers: { apikey: cfg.SUPABASE_SERVICE_KEY, Authorization: 'Bearer ' + token },
+    });
+    if (!userRes.ok) return proxyJson({ ok: false, error: 'Login khatam ho gaya — dobara login karein' }, 401);
+    const user = await userRes.json();
+    if (!user || !user.id) return proxyJson({ ok: false, error: 'Login khatam ho gaya — dobara login karein' }, 401);
+    const profRows = await sb(cfg, 'profiles?id=eq.' + encodeURIComponent(user.id) + '&select=id,blocked&limit=1');
+    if (profRows && profRows[0] && profRows[0].blocked)
+      return proxyJson({ ok: false, error: 'Aap ka account band hai — support se rabta karein' }, 403);
+    const deposits = await fetchAllDeposits(cfg);
+    const dup = findDupDeposit(deposits, normTxnId(trx), null);
+    const txnStored = trx + (shot ? ' | Screenshot: ' + shot : '');
+    if (dup) {
+      const ins = await sb(cfg, 'deposits', { method: 'POST', body: JSON.stringify({
+        user_id: user.id, amount: amt, method,
+        txn_id: txnStored + ' • 🚨 Auto-reject: duplicate Transaction ID (pehle Deposit #' + dup.id + ')',
+        status: 'rejected',
+      }) });
+      const dep = Array.isArray(ins) ? ins[0] : ins;
+      log('Duplicate txn auto-reject, naya deposit:', dep && dep.id, 'pehla:', dup.id);
+      return proxyJson({ ok: false, duplicate: true, deposit_id: dep && dep.id, warning: DUP_TXN_WARNING });
+    }
+    const ins = await sb(cfg, 'deposits', { method: 'POST', body: JSON.stringify({
+      user_id: user.id, amount: amt, method, txn_id: txnStored, status: 'pending',
+    }) });
+    const dep = Array.isArray(ins) ? ins[0] : ins;
+    return proxyJson({ ok: true, deposit_id: dep && dep.id });
+  } catch (e) {
+    log('Deposit submit error:', e.message);
+    return proxyJson({ ok: false, error: 'Deposit submit nahi ho saka — kuch dair baad dobara try karein' }, 500);
+  }
+}
+// Cron sweep: jo duplicate kisi raste se pending reh gaya (purana record,
+// worker band tha, race) wo har minute auto-reject. Approved duplicate
+// khud balance nahi kaat-ta — admin report me aata hai taake Faisal
+// khud faisla kare (manual credit bhi ho sakta hai).
+async function sweepDuplicateDeposits(cfg, state) {
+  const deposits = await fetchAllDeposits(cfg);
+  const seen = new Map();
+  let rejected = 0;
+  const approvedDups = [];
+  for (const d of deposits) {
+    const norm = normTxnId(d.txn_id);
+    if (!norm || norm.length < 6) continue;
+    if (d.status !== 'pending' && d.status !== 'approved') continue;
+    const first = seen.get(norm);
+    if (!first) { seen.set(norm, d); continue; }
+    if (d.status === 'pending') {
+      const note = String(d.txn_id || '') + ' • 🚨 Auto-reject: duplicate Transaction ID (pehle Deposit #' + first.id + ')';
+      const upd = await sb(cfg, 'deposits?id=eq.' + d.id + '&status=eq.pending', {
+        method: 'PATCH', body: JSON.stringify({ status: 'rejected', txn_id: note }),
+      });
+      if (upd && upd.length) { rejected++; log('Sweep duplicate auto-reject deposit:', d.id, 'pehla:', first.id); }
+    } else {
+      approvedDups.push({ id: d.id, first_id: first.id, amount: d.amount, user_id: d.user_id });
+    }
+  }
+  state.dupDeposits = { rejected, approvedDups: approvedDups.length };
+  try {
+    await saveSetting(cfg, state, 'duplicate_deposit_report_api_key_data', JSON.stringify({
+      at: new Date().toISOString(), rejected_now: rejected, approved_duplicates: approvedDups.slice(0, 20),
+    }));
+  } catch (e) { log('Duplicate report save fail:', e.message); }
+}
+
 // Hafte me ek dafa backup reminder note settings me likho — admin
 // dashboard is se alert dikhata hai agar backup purana ho.
 async function weeklyBackupNote(cfg, state) {
@@ -1475,6 +1584,9 @@ export default {
     }
     if (url.pathname === '/placeorder') {
       return handlePlaceOrder(request, env);
+    }
+    if (url.pathname === '/depositsubmit') {
+      return handleDepositSubmit(request, env);
     }
     if (url.pathname === '/testemail') {
       return handleTestEmail(request, env);
