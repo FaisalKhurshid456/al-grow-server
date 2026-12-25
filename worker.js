@@ -517,9 +517,10 @@ async function runOnce(env) {
   try { await checkProviderBalancesHourly(cfg, state); } catch (e) { log('Provider balance hourly fail:', e.message); }
   try { await refreshProviderRatesDaily(cfg, state); } catch (e) { log('Rates daily refresh fail:', e.message); }
   try { await weeklyBackupNote(cfg, state); } catch (e) { log('Backup note fail:', e.message); }
+  try { await checkDepositReminders(cfg, state); } catch (e) { log('Deposit reminder fail:', e.message); }
   const d = state.dispatch || { pending: 0, attempted: 0, sent: 0, failed: 0 };
   return { ok: true, sentTotal: state.sentTotal, pending: d.pending,
-    attempted: d.attempted, failed: d.failed, time: new Date().toISOString() };
+    attempted: d.attempted, failed: d.failed, reminder: state.reminder || null, time: new Date().toISOString() };
 }
 
 // ---------- Provider API proxy (admin panel ke liye, CORS bypass) ----------
@@ -1248,6 +1249,201 @@ async function handlePlaceOrder(request, env) {
   }
 }
 
+
+// ---------- Naya user deposit reminder email (1 ghanta, sirf ek dafa) ----------
+// Free email raste (dono Admin Settings se, key Faisal khud dalega):
+//  - Brevo: free 300 email/roz, sender email verify karna hota hai.
+//  - Resend: free 100 email/roz / 3000 mahina, apna domain verify lazmi
+//    (bina domain sirf apni account email par test jata hai).
+// Config settings key 'email_api_key_data' me hai (api_key naam = admin-read
+// only, customer ko key kabhi nahi dikhti). Key na ho to email skip hota hai
+// aur dedupe record NAHI banta — key dalte hi eligible users ko chala jayega.
+// Duplicate rok: 'deposit_reminder_sent_api_key_data' me har user ka record,
+// bhejne se PEHLE claim likha jata hai taake do cron run ek saath na bhej dein.
+function parseJsonSetting(raw, fallback) {
+  if (raw && typeof raw === 'object') return raw;
+  try { const v = JSON.parse(raw || ''); return (v && typeof v === 'object') ? v : fallback; }
+  catch (e) { return fallback; }
+}
+function escHtml(v) {
+  return String(v == null ? '' : v).replace(/[&<>"']/g, (c) =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function emailConfig(st) {
+  const c = parseJsonSetting(st.email_api_key_data, {});
+  return {
+    provider: String(c.provider || 'brevo').toLowerCase() === 'resend' ? 'resend' : 'brevo',
+    apiKey: String(c.apiKey || c.api_key || '').trim(),
+    fromEmail: String(c.fromEmail || c.from_email || '').trim(),
+    fromName: String(c.fromName || c.from_name || st.site_name || 'Al-Grow').trim() || 'Al-Grow',
+  };
+}
+function welcomeOfferText(st) {
+  const bonus = parseFloat(st.deposit_bonus_percent) || 0;
+  if (bonus > 0) return 'Deposit par ' + bonus + '% welcome bonus bhi milega — masalan Rs 1,000 deposit par Rs ' +
+    Math.round(1000 * bonus / 100).toLocaleString('en-PK') + ' extra balance.';
+  if (featOnW(st, 'feat_welcome_coupon')) {
+    const pct = parseFloat(st.welcome_coupon_percent);
+    return 'Aap ke pehle order par WELCOME10 se ' + (isFinite(pct) ? pct : 10) +
+      '% welcome discount khud lag jayega — coupon likhne ki zaroorat nahi.';
+  }
+  return 'Pehla deposit karke aap foran order shuru kar sakte hain.';
+}
+function reminderEmail(st, userEmail) {
+  const site = String(st.site_name || 'Al-Grow').trim() || 'Al-Grow';
+  const wa = String(st.support_whatsapp || '').replace(/[^0-9]/g, '') || '923147268430';
+  const offer = welcomeOfferText(st);
+  const subject = site + ' — aap ka welcome offer abhi baaki hai 🎁';
+  const text = [
+    'Assalamualaikum!',
+    '',
+    'Aap ne ' + site + ' par account banaya, bohat shukriya. Fikar na karein, aap ka account bilkul mehfooz hai — bas abhi tak aap ne koi deposit nahi kiya, is liye order shuru nahi ho saka.',
+    '',
+    offer,
+    '',
+    'Jaldi deposit karke welcome offer hasil karein: ' + SITE_URL + '/#funds',
+    '',
+    'Koi sawaal ya masla ho to panel par AI Support chat se pooch lein (' + SITE_URL + '/#aisupport) ya WhatsApp par rabta karein: https://wa.me/' + wa,
+    '',
+    'Hum aap ki madad ke liye hazir hain.',
+    '— Team ' + site,
+  ].join('\n');
+  const html = '<div style="font-family:Arial,sans-serif;line-height:1.7;color:#111827;max-width:560px;margin:auto;padding:24px">' +
+    '<h2 style="color:#ea580c;margin:0 0 12px">Assalamualaikum! 👋</h2>' +
+    '<p>Aap ne <b>' + escHtml(site) + '</b> par account banaya, bohat shukriya. <b>Fikar na karein, aap ka account bilkul mehfooz hai</b> — bas abhi tak aap ne koi deposit nahi kiya, is liye order shuru nahi ho saka.</p>' +
+    '<p style="background:#fff7ed;border:1px dashed #f97316;border-radius:12px;padding:14px">🎁 <b>' + escHtml(offer) + '</b></p>' +
+    '<p><a href="' + SITE_URL + '/#funds" style="display:inline-block;background:#f97316;color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px">💰 Deposit Karein aur Welcome Offer Lein</a></p>' +
+    '<p>Koi sawaal ya masla ho to panel par <a href="' + SITE_URL + '/#aisupport">🤖 AI Support chat</a> se pooch lein ya ' +
+    '<a href="https://wa.me/' + wa + '">WhatsApp par rabta karein</a>. Hum aap ki madad ke liye hazir hain.</p>' +
+    '<p style="color:#6b7280">— Team ' + escHtml(site) + '</p></div>';
+  return { subject, text, html };
+}
+async function sendEmail(st, to, subject, html, text) {
+  const c = emailConfig(st);
+  if (!c.apiKey || !c.fromEmail) throw new Error('Email set nahi hai — Admin Settings me provider, from email aur API key dalen');
+  if (c.provider === 'resend') {
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + c.apiKey, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: c.fromName + ' <' + c.fromEmail + '>', to: [to], subject, html, text }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) throw new Error('Resend email fail (HTTP ' + res.status + '): ' +
+      String((data && (data.message || data.name)) || 'domain/from email check karein').slice(0, 200));
+    return data && data.id;
+  }
+  const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+    method: 'POST',
+    headers: { 'api-key': c.apiKey, 'Content-Type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({
+      sender: { name: c.fromName, email: c.fromEmail },
+      to: [{ email: to }], subject, htmlContent: html, textContent: text,
+    }),
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw new Error('Brevo email fail (HTTP ' + res.status + '): ' +
+    String((data && (data.message || data.code)) || 'sender verify / API key check karein').slice(0, 200));
+  return data && data.messageId;
+}
+async function checkDepositReminders(cfg, state) {
+  const st = await loadSettingsMap(cfg, state);
+  const report = { at: new Date().toISOString(), eligible: 0, sent: 0, failed: 0, skippedDeposit: 0, waitingKey: false };
+  state.reminder = report;
+  if (!featOnW(st, 'feat_deposit_reminder')) return report;
+  const delayH = Math.min(72, Math.max(0.25, parseFloat(st.deposit_reminder_delay_hours) || 1));
+  const now = Date.now();
+  const dueBefore = new Date(now - delayH * 3600 * 1000).toISOString();
+  const windowFrom = new Date(now - 72 * 3600 * 1000).toISOString(); // purane users ko achanak email na jaye
+  const sentMap = parseJsonSetting(st.deposit_reminder_sent_api_key_data, {});
+  Object.keys(sentMap).forEach((k) => {
+    const t = Date.parse((sentMap[k] && sentMap[k].at) || '') || 0;
+    if (now - t > 30 * 24 * 3600 * 1000) delete sentMap[k];
+  });
+  const users = await sb(cfg, 'profiles?created_at=lte.' + encodeURIComponent(dueBefore) +
+    '&created_at=gte.' + encodeURIComponent(windowFrom) +
+    '&select=id,email,balance,is_admin,blocked,created_at&order=created_at.asc&limit=100');
+  const c = emailConfig(st);
+  let mapDirty = false;
+  for (const u of users || []) {
+    if (report.sent + report.failed >= 20) break; // ek run me zyada se zyada 20
+    if (!u.email || u.is_admin || u.blocked || Number(u.balance || 0) > 0) continue;
+    const prev = sentMap[u.id];
+    if (prev) {
+      if (prev.status === 'sent' || prev.status === 'deposit') continue;
+      if (prev.status === 'sending' && now - (Date.parse(prev.at) || 0) < 10 * 60 * 1000) continue;
+      if (prev.status === 'failed' && Number(prev.attempts || 0) >= 3) continue;
+    }
+    const deps = await sb(cfg, 'deposits?user_id=eq.' + encodeURIComponent(u.id) + '&select=id&limit=1');
+    if (deps && deps.length) {
+      sentMap[u.id] = { status: 'deposit', at: new Date().toISOString() };
+      mapDirty = true; report.skippedDeposit++; continue;
+    }
+    report.eligible++;
+    if (!c.apiKey || !c.fromEmail) { report.waitingKey = true; continue; }
+    const attempts = Number((prev && prev.attempts) || 0) + 1;
+    sentMap[u.id] = { status: 'sending', at: new Date().toISOString(), attempts };
+    await saveSetting(cfg, state, 'deposit_reminder_sent_api_key_data', JSON.stringify(sentMap)); // claim pehle
+    mapDirty = false;
+    try {
+      const mail = reminderEmail(st, u.email);
+      await sendEmail(st, u.email, mail.subject, mail.html, mail.text);
+      sentMap[u.id] = { status: 'sent', at: new Date().toISOString(), attempts };
+      report.sent++;
+      log('Deposit reminder email gaya:', u.email);
+    } catch (e) {
+      sentMap[u.id] = { status: 'failed', at: new Date().toISOString(), attempts, error: String(e.message).slice(0, 200) };
+      report.failed++;
+      log('Deposit reminder email fail:', u.email, e.message);
+    }
+    await saveSetting(cfg, state, 'deposit_reminder_sent_api_key_data', JSON.stringify(sentMap));
+  }
+  if (mapDirty) {
+    try { await saveSetting(cfg, state, 'deposit_reminder_sent_api_key_data', JSON.stringify(sentMap)); }
+    catch (e) { log('Reminder record save fail:', e.message); }
+  }
+  const prevReport = parseJsonSetting(st.deposit_reminder_report_api_key_data, {});
+  if (report.eligible || report.sent || report.failed ||
+      now - (Date.parse(prevReport.at || '') || 0) > 3600 * 1000) {
+    try { await saveSetting(cfg, state, 'deposit_reminder_report_api_key_data', JSON.stringify(report)); }
+    catch (e) { log('Reminder report save fail:', e.message); }
+  }
+  if (report.eligible || report.sent || report.failed)
+    log('Deposit reminders:', JSON.stringify(report));
+  return report;
+}
+// POST /testemail (sirf admin login token) — settings save karke test bhejo
+async function handleTestEmail(request, env) {
+  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
+  if (request.method !== 'POST') return proxyJson({ ok: false, error: 'POST karein' }, 405);
+  const cfg = getConfig(env);
+  if (cfg.missing.length) return proxyJson({ ok: false, error: 'Server set nahi hai' }, 500);
+  const token = (request.headers.get('authorization') || '').replace(/^Bearer\s+/i, '').trim();
+  if (!token) return proxyJson({ ok: false, error: 'Pehle admin Login karein' }, 401);
+  try {
+    const userRes = await fetch(cfg.SUPABASE_URL + '/auth/v1/user', {
+      headers: { apikey: cfg.SUPABASE_SERVICE_KEY, Authorization: 'Bearer ' + token },
+    });
+    if (!userRes.ok) return proxyJson({ ok: false, error: 'Login khatam ho gaya — dobara login karein' }, 401);
+    const user = await userRes.json();
+    const prof = await sb(cfg, 'profiles?id=eq.' + encodeURIComponent(user.id) + '&select=is_admin,email&limit=1');
+    const isAdmin = (prof && prof[0] && prof[0].is_admin) ||
+      String(user.email || '').toLowerCase() === 'khurshidfaisal76@gmail.com';
+    if (!isAdmin) return proxyJson({ ok: false, error: 'Ye sirf admin ke liye hai' }, 403);
+    let body = {};
+    try { body = await request.json(); } catch (e) { /* khaali body theek hai */ }
+    const to = String(body.to || user.email || '').trim();
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to)) return proxyJson({ ok: false, error: 'Test email ka address sahi likhein' }, 400);
+    const st = await loadSettingsMap(cfg, {});
+    const mail = reminderEmail(st, to);
+    await sendEmail(st, to, '[Test] ' + mail.subject, mail.html, mail.text);
+    log('Test reminder email gaya:', to);
+    return proxyJson({ ok: true, to });
+  } catch (e) {
+    log('Test email fail:', e.message);
+    return proxyJson({ ok: false, error: String(e.message).slice(0, 300) }, 502);
+  }
+}
+
 // Hafte me ek dafa backup reminder note settings me likho — admin
 // dashboard is se alert dikhata hai agar backup purana ho.
 async function weeklyBackupNote(cfg, state) {
@@ -1279,6 +1475,9 @@ export default {
     }
     if (url.pathname === '/placeorder') {
       return handlePlaceOrder(request, env);
+    }
+    if (url.pathname === '/testemail') {
+      return handleTestEmail(request, env);
     }
     if (url.pathname === '/apikey') {
       return handleApiKey(request, env);
