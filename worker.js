@@ -276,7 +276,7 @@ async function sendPendingOrders(cfg, state) {
 function mapProviderStatus(s) {
   const v = String(s || '').toLowerCase();
   if (v.includes('complete')) return 'completed';
-  if (v.includes('partial')) return 'completed';
+  if (v.includes('partial')) return 'partial';
   if (v.includes('cancel')) return 'cancelled';
   if (v.includes('refund')) return 'cancelled';
   return 'processing';
@@ -285,7 +285,7 @@ function mapProviderStatus(s) {
 async function checkProcessingOrders(cfg, state) {
   const orders = await sb(cfg,
     'orders?status=eq.processing&provider_order_id=not.is.null&order=created_at.asc&limit=50' +
-    '&select=id,service_id,provider_order_id,user_id,charge'
+    '&select=id,service_id,provider_order_id,user_id,charge,quantity'
   );
   for (const order of orders || []) {
     try {
@@ -314,6 +314,9 @@ async function checkProcessingOrders(cfg, state) {
           });
           log('Order #' + order.id + ' cancelled (auto refund band hai — admin manual refund kare)');
         }
+      } else if (next === 'partial') {
+        const st = await loadSettingsMap(cfg, state);
+        await refundPartialOrder(cfg, state, order, data, featOnW(st, 'feat_auto_refund'));
       } else if (next !== 'processing') {
         await sb(cfg, 'orders?id=eq.' + order.id, {
           method: 'PATCH',
@@ -626,6 +629,47 @@ async function refundCancelledOrder(cfg, state, order) {
   }
   await noteError(cfg, state, order.id,
     'Provider ne order cancel kiya — Rs ' + charge + ' customer balance me auto refund ho gaya.');
+  return true;
+}
+
+
+// Partial order: jitna deliver nahi hua (remains), charge ka utna hissa
+// customer balance me auto wapis. Duplicate guard: status sirf
+// processing se partial claim hota hai — dobara run par refund nahi hota.
+async function refundPartialOrder(cfg, state, order, data, autoRefund) {
+  const claimed = await sb(cfg,
+    'orders?id=eq.' + order.id + '&status=eq.processing',
+    { method: 'PATCH', body: JSON.stringify({ status: 'partial' }) });
+  if (!claimed || !claimed.length) {
+    log('Order #' + order.id + ' partial refund skip — status pehle badal chuka (duplicate guard)');
+    return false;
+  }
+  const qty = Number(order.quantity || 0);
+  const remains = Math.max(0, Math.min(Number(data && data.remains || 0), qty || 0));
+  const charge = Number(order.charge || 0);
+  const refund = (qty > 0 && remains > 0)
+    ? Math.round(charge * remains / qty * 100) / 100 : 0;
+  if (!autoRefund) {
+    await noteError(cfg, state, order.id,
+      'Partial order — ' + remains + '/' + qty + ' deliver nahi hua, Rs ' + refund +
+      ' refund banta hai (auto refund band hai — admin manual refund kare).');
+    return true;
+  }
+  if (refund > 0 && order.user_id) {
+    const rows = await sb(cfg, 'profiles?id=eq.' + order.user_id + '&select=id,balance&limit=1');
+    if (rows && rows[0]) {
+      const newBal = Math.round((Number(rows[0].balance || 0) + refund) * 100) / 100;
+      await sb(cfg, 'profiles?id=eq.' + order.user_id, {
+        method: 'PATCH', body: JSON.stringify({ balance: newBal }),
+      });
+      log('Order #' + order.id + ' partial — Rs ' + refund + ' customer ko auto refund, naya balance Rs ' + newBal);
+    } else {
+      log('Order #' + order.id + ' partial refund fail — profile nahi mili');
+    }
+  }
+  await noteError(cfg, state, order.id,
+    'Partial order — ' + remains + '/' + qty + ' deliver nahi hua, Rs ' + refund +
+    ' aap ke balance me auto refund ho gaya.');
   return true;
 }
 
