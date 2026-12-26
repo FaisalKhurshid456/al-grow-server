@@ -168,14 +168,14 @@ async function providerCall(cfg, params, provider) {
   return data;
 }
 
-// ---------- Pending orders provider ko bhejo ----------
+/* STRICT RULE: ek link par pehla order active (pending/processing) ho to dusra order provider ko NAHI jayega. */ function normOrderLink(v){let n=String(v||'').trim().toLowerCase(); n=n.replace(/^https?:\/\//,'').replace(/^www\./,'').replace(/([?&])(utm_[^=&]+|igsh|igshid|si|feature|ref|_t|_r)=[^&#]*/g,'').replace(/&&+/g,'&').replace(/\?&/g,'?').replace(/[?&]+$/,'').replace(/\/+$/,''); const m=n.match(/^(?:m\.)?(instagram\.com|tiktok\.com|youtube\.com|x\.com|twitter\.com|facebook\.com)\/@?([a-z0-9._-]+)$/); if(m)return m[1]+'/'+m[2]; return n.replace(/^@/,'');} async function fetchActiveOrders(cfg){const all=[]; for(let off=0;off<10000;off+=1000){const rows=await sb(cfg,'orders?status=in.(pending,processing)&select=id,link,status,created_at&order=id.asc&limit=1000&offset='+off); if(!rows||!rows.length)break; all.push(...rows); if(rows.length<1000)break;} return all;} function activeLinkBlocker(active,order){const n=normOrderLink(order.link); if(!n)return null; return active.find(o=>o.id!==order.id&&normOrderLink(o.link)===n&&(o.status==='processing'||!order.id||o.id<order.id))||null;} /* Pending orders provider ko bhejo */
 async function sendPendingOrders(cfg, state) {
   state.dispatch = { pending: 0, attempted: 0, sent: 0, failed: 0, errors: [] };
   const orders = await sb(cfg,
     'orders?status=eq.pending&provider_order_id=is.null&service_id=neq.child-panel&order=created_at.asc&limit=20' +
-    '&select=id,service_id,service_name,link,quantity'
+    '&select=id,user_id,service_id,service_name,link,quantity,charge'
   );
-  state.dispatch.pending = (orders || []).length;
+  state.dispatch.pending = (orders || []).length; state.dispatch.blockedDuplicateLink = 0; let activeOrders = []; try { activeOrders = await fetchActiveOrders(cfg); } catch (e) { log('STRICT active-link check fail, dispatch roka gaya:', e.message); state.dispatch.errors.push({ order: 0, error: 'Active-link check fail: ' + e.message }); return; }
   for (const order of orders || []) {
     state.dispatch.attempted++;
     const failOrder = async (message, providerName) => {
@@ -187,7 +187,7 @@ async function sendPendingOrders(cfg, state) {
       });
       await noteError(cfg, state, order.id, message);
     };
-    // Service ki provider_service_id services table se lo
+    const dupBlocker = activeLinkBlocker(activeOrders, order); if (dupBlocker) { try { const claimedDup = await sb(cfg, 'orders?id=eq.' + order.id + '&status=eq.pending&provider_order_id=is.null', { method: 'PATCH', body: JSON.stringify({ status: 'cancelled' }) }); if (claimedDup && claimedDup.length) { const dupCharge = Number(order.charge || 0); if (dupCharge > 0 && order.user_id) { const pr = await sb(cfg, 'profiles?id=eq.' + order.user_id + '&select=id,balance&limit=1'); if (pr && pr[0]) await sb(cfg, 'profiles?id=eq.' + order.user_id, { method: 'PATCH', body: JSON.stringify({ balance: Math.round((Number(pr[0].balance || 0) + dupCharge) * 100) / 100 }) }); } activeOrders = activeOrders.filter(o => o.id !== order.id); state.dispatch.blockedDuplicateLink++; await noteError(cfg, state, order.id, 'Strict rule: is link par Order #' + dupBlocker.id + ' pehle se active hai, is liye ye dusra order provider ko nahi bheja gaya aur Rs ' + dupCharge + ' balance me auto refund ho gaya. Pehla order mukammal hone ke baad dobara order karein.'); log('Duplicate active-link order blocked:', order.id, 'blocker:', dupBlocker.id, 'refund:', dupCharge); } } catch (e) { await failOrder('Duplicate link block/refund fail: ' + e.message, ''); } continue; } /* Service ki provider_service_id services table se lo */
     let providerServiceId = null;
     let serviceProvider = '';
     try {
@@ -672,7 +672,7 @@ async function saveDispatchReport(cfg, state) {
   if (!d || (!d.pending && !d.sent)) return;
   const report = {
     at: new Date().toISOString(), pending: d.pending, attempted: d.attempted,
-    sent: d.sent, failed: d.failed, errors: d.errors.slice(0, 20),
+    sent: d.sent, failed: d.failed, blockedDuplicateLink: d.blockedDuplicateLink || 0, errors: d.errors.slice(0, 20),
   };
   try {
     const st = await loadSettingsMap(cfg, state);
@@ -686,7 +686,7 @@ async function saveDispatchReport(cfg, state) {
   } catch (e) { log('Dispatch report save fail:', e.message); }
 }
 
-async function runOnce(env, forceTest) {
+/* AUTO SELF SYSTEM (har ghante): 1) 12 ghante se zyada pending (provider ko gaya hi nahi) cancel + full refund, processing par speedup. 2) Completed order par drop (remains wapis) ho to provider refill, na ho to partial/cancelled refund. 3) Partial refund jo na mila ho wo ek dafa claim-guard se de do. Provider-deleted services auto-test (6 ghante) remove karta hai. */ async function autoSelfSystem(cfg, state) { const st = await loadSettingsMap(cfg, state); const report = { at: new Date().toISOString(), stuckPendingCancelled: 0, stuckProcessing: 0, speedupSent: 0, dropChecked: 0, dropFound: 0, refillSent: 0, partialRefundsPaid: 0, errors: [] }; state.autoSelf = report; const last = Date.parse(st.auto_self_last_at || '') || 0; if (Date.now() - last < 55 * 60 * 1000) { report.skipped = 'hourly'; return report; } await saveSetting(cfg, state, 'auto_self_last_at', new Date().toISOString()); const selfLog = parseJsonSetting(st.auto_self_log_api_key_data, {}); if (!selfLog.refills || typeof selfLog.refills !== 'object') selfLog.refills = {}; const cutoff12 = new Date(Date.now() - 12 * 3600 * 1000).toISOString(); try { const stuck = await sb(cfg, 'orders?status=in.(pending,processing)&created_at=lte.' + encodeURIComponent(cutoff12) + '&select=id,user_id,service_id,quantity,charge,status,provider_order_id,created_at&order=created_at.asc&limit=100'); for (const o of stuck || []) { if (o.status === 'pending' && !o.provider_order_id && o.service_id !== 'child-panel') { const claimed = await sb(cfg, 'orders?id=eq.' + o.id + '&status=eq.pending&provider_order_id=is.null', { method: 'PATCH', body: JSON.stringify({ status: 'cancelled' }) }); if (claimed && claimed.length) { const ch = Number(o.charge || 0); if (ch > 0 && o.user_id) { const pr = await sb(cfg, 'profiles?id=eq.' + o.user_id + '&select=id,balance&limit=1'); if (pr && pr[0]) await sb(cfg, 'profiles?id=eq.' + o.user_id, { method: 'PATCH', body: JSON.stringify({ balance: Math.round((Number(pr[0].balance || 0) + ch) * 100) / 100 }) }); } report.stuckPendingCancelled++; await noteError(cfg, state, o.id, 'Auto self: order 12 ghante se zyada pending raha aur provider ko nahi gaya, is liye cancel karke Rs ' + ch + ' balance me auto refund ho gaya. Dobara order karein.'); } } else if (o.status === 'processing' && o.provider_order_id) { report.stuckProcessing++; try { const r = await requestSpeedup(cfg, state, o, 'auto-self-12h'); if (r && r.ok) report.speedupSent++; } catch (e) { report.errors.push('speedup #' + o.id + ': ' + e.message); } } } } catch (e) { report.errors.push('stuck: ' + e.message); } try { const parts = await sb(cfg, 'orders?status=eq.partial&select=id,user_id,quantity,charge,provider_error&order=id.asc&limit=200'); for (const o of parts || []) { const m = String(o.provider_error || '').match(/Rs ([0-9]+(?:\.[0-9]+)?) refund banta hai/); if (!m) continue; const amt = Math.round(parseFloat(m[1]) * 100) / 100; if (!(amt > 0) || !o.user_id) continue; const claimNote = 'Auto self: partial refund Rs ' + amt + ' de raha hai (duplicate guard).'; const claimed = await sb(cfg, 'orders?id=eq.' + o.id + '&status=eq.partial&provider_error=eq.' + encodeURIComponent(o.provider_error), { method: 'PATCH', body: JSON.stringify({ provider_error: claimNote }) }); if (!claimed || !claimed.length) continue; const pr = await sb(cfg, 'profiles?id=eq.' + o.user_id + '&select=id,balance&limit=1'); if (pr && pr[0]) { await sb(cfg, 'profiles?id=eq.' + o.user_id, { method: 'PATCH', body: JSON.stringify({ balance: Math.round((Number(pr[0].balance || 0) + amt) * 100) / 100 }) }); report.partialRefundsPaid++; await noteError(cfg, state, o.id, 'Auto self: partial order ka baaki Rs ' + amt + ' refund jo reh gaya tha, wo aap ke balance me auto refund ho gaya.'); } else { report.errors.push('partial refund profile nahi mili #' + o.id); } } } catch (e) { report.errors.push('partial: ' + e.message); } try { const since14 = new Date(Date.now() - 14 * 24 * 3600 * 1000).toISOString(); const done = await sb(cfg, 'orders?status=eq.completed&provider_order_id=not.is.null&created_at=gte.' + encodeURIComponent(since14) + '&select=id,user_id,service_id,quantity,charge,status,provider_order_id,created_at&order=created_at.desc&limit=100'); for (const o of done || []) { try { let svcProvider = ''; const srows = await sb(cfg, 'services?id=eq.' + encodeURIComponent(o.service_id) + '&select=provider&limit=1'); if (srows && srows[0]) svcProvider = srows[0].provider || ''; const provider = await resolveProvider(cfg, state, svcProvider); if (!provider) continue; const data = await providerCall(cfg, { action: 'status', order: String(o.provider_order_id) }, provider); report.dropChecked++; const remains = Number(data && data.remains || 0); const next = mapProviderStatus(data && data.status, data && data.remains); if (!(remains > 0) && next === 'completed') continue; report.dropFound++; const prevRefill = Date.parse(selfLog.refills[String(o.id)] || '') || 0; let refilled = false; if (Date.now() - prevRefill > 24 * 3600 * 1000) { selfLog.refills[String(o.id)] = new Date().toISOString(); try { await providerCall(cfg, { action: 'refill', order: String(o.provider_order_id) }, provider); refilled = true; report.refillSent++; await noteError(cfg, state, o.id, 'Auto self: completed order par drop mila (remains ' + remains + '), provider ko refill request bhej di gayi hai.'); } catch (e) { report.errors.push('refill #' + o.id + ': ' + e.message); } } if (!refilled && next === 'partial') await refundPartialOrder(cfg, state, o, data, true); else if (!refilled && next === 'cancelled') await refundCancelledOrder(cfg, state, o); } catch (e) { report.errors.push('drop #' + o.id + ': ' + e.message); } } } catch (e) { report.errors.push('drop: ' + e.message); } try { await saveSetting(cfg, state, 'auto_self_log_api_key_data', JSON.stringify(selfLog)); await saveSetting(cfg, state, 'auto_self_report_api_key_data', JSON.stringify(report)); } catch (e) { log('Auto self report save fail:', e.message); } log('Auto self system:', JSON.stringify(report)); return report; } async function runOnce(env, forceTest) {
   const cfg = getConfig(env);
   const state = { errorColumnKnown: null, sentTotal: 0 };
   if (cfg.missing.length) {
@@ -702,10 +702,10 @@ async function runOnce(env, forceTest) {
   try { await weeklyBackupNote(cfg, state); } catch (e) { log('Backup note fail:', e.message); }
   try { await checkDepositReminders(cfg, state); } catch (e) { log('Deposit reminder fail:', e.message); }
   try { await sweepDuplicateDeposits(cfg, state); } catch (e) { log('Duplicate deposit sweep fail:', e.message); }
-  try { await speedupProcessingHourly(cfg, state); } catch (e) { log('Auto speedup fail:', e.message); }
+  try { await speedupProcessingHourly(cfg, state); } try { await autoSelfSystem(cfg, state); } catch (e) { log('Auto self system fail:', e.message); } catch (e) { log('Auto speedup fail:', e.message); }
   const d = state.dispatch || { pending: 0, attempted: 0, sent: 0, failed: 0 };
   return { ok: true, sentTotal: state.sentTotal, pending: d.pending,
-    attempted: d.attempted, failed: d.failed, reminder: state.reminder || null, dupDeposits: state.dupDeposits || null, speedup: state.speedup || null, time: new Date().toISOString() };
+    attempted: d.attempted, failed: d.failed, reminder: state.reminder || null, autoSelf: state.autoSelf || null, dupDeposits: state.dupDeposits || null, speedup: state.speedup || null, time: new Date().toISOString() };
 }
 
 // ---------- Provider API proxy (admin panel ke liye, CORS bypass) ----------
@@ -1392,7 +1392,7 @@ async function handlePlaceOrder(request, env) {
     if (!userRes.ok) return proxyJson({ ok: false, error: 'Login khatam ho gaya — dobara login karein' }, 401);
     const user = await userRes.json();
     if (!user || !user.id) return proxyJson({ ok: false, error: 'Login khatam ho gaya — dobara login karein' }, 401);
-    let deducted = null;
+    const activeDup = activeLinkBlocker(await fetchActiveOrders(cfg), { id: 0, link: body.p_link }); if (activeDup) return proxyJson({ ok: false, duplicate_link: true, error: 'Is link par Order #' + activeDup.id + ' pehle se active hai — pehla order mukammal hone tak dusra order nahi lag sakta.' }, 409); let deducted = null;
     for (let attempt = 0; attempt < 3 && deducted === null; attempt++) {
       const rows = await sb(cfg, 'profiles?id=eq.' + encodeURIComponent(user.id) + '&select=id,balance,blocked&limit=1');
       const prof = rows && rows[0];
@@ -1650,9 +1650,9 @@ async function fetchAllDeposits(cfg) {
   return all;
 }
 function findDupDeposit(deposits, norm, excludeId) {
-  if (!norm || norm.length < 6) return null;
+  if (!norm) return null; // STRICT: koi bhi duplicate transaction ID dobara nahi chalegi
   return deposits.find(d => d.id !== excludeId &&
-    (d.status === 'pending' || d.status === 'approved') &&
+    // STRICT: pending/approved/rejected, har purana record duplicate rokega
     normTxnId(d.txn_id) === norm) || null;
 }
 async function handleDepositSubmit(request, env) {
@@ -1715,8 +1715,8 @@ async function sweepDuplicateDeposits(cfg, state) {
   const approvedDups = [];
   for (const d of deposits) {
     const norm = normTxnId(d.txn_id);
-    if (!norm || norm.length < 6) continue;
-    if (d.status !== 'pending' && d.status !== 'approved') continue;
+    if (!norm) continue; // STRICT: chhoti ID bhi duplicate ho to block
+    // STRICT: rejected record bhi pehla record hai, usi ID par naya pending auto-reject hoga
     const first = seen.get(norm);
     if (!first) { seen.set(norm, d); continue; }
     if (d.status === 'pending') {
@@ -1725,8 +1725,7 @@ async function sweepDuplicateDeposits(cfg, state) {
         method: 'PATCH', body: JSON.stringify({ status: 'rejected', txn_id: note }),
       });
       if (upd && upd.length) { rejected++; log('Sweep duplicate auto-reject deposit:', d.id, 'pehla:', first.id); }
-    } else {
-      approvedDups.push({ id: d.id, first_id: first.id, amount: d.amount, user_id: d.user_id });
+    } else if (d.status === 'approved') {
     }
   }
   state.dupDeposits = { rejected, approvedDups: approvedDups.length };
