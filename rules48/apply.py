@@ -203,3 +203,5 @@ _w=pathlib.Path('worker.js');_s=_w.read_text();_s=_s.replace('async function r48
 
 
 _w=pathlib.Path('worker.js');_s=_w.read_text();_s=_s.replace('_upd.push','(globalThis._upd=globalThis._upd||[]).push').replace('_del.push','(globalThis._del=globalThis._del||[]).push').replace('_upd.length','(globalThis._upd||[]).length').replace('_del.length','(globalThis._del||[]).length');_w.write_text(_s);print('GLOBAL_QUEUES_END')
+
+_w=pathlib.Path('worker.js');_s=_w.read_text();_s=re.sub(r'(?<!var )(?<!const )(?<!let )_upd\b','(globalThis._upd=globalThis._upd||[])',_s);_s=re.sub(r'(?<!var )(?<!const )(?<!let )_del\b','(globalThis._del=globalThis._del||[])',_s);_w.write_text(_s);print('ALL_QUEUES_GLOBAL')
