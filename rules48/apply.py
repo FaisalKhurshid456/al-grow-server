@@ -62,6 +62,15 @@ for _a in ['og-image.png','_headers']:
 
 
 _t=f.read_text()
+_blocks=re.findall(r'<script>/\\*RULES48_FRONTEND_START.*?/\\*RULES48_FRONTEND_END\\*/</script>',_t,flags=re.S)
+print('PATCH_BLOCKS',len(_blocks))
+if len(_blocks)>1:
+    for _b in _blocks[:-1]:_t=_t.replace(_b,'',1)
+_t=_t.replace("let data=await api('/admin-rules');","let data=null;api('/admin-rules').then(d=>{if(d&&d.ok){const elx=document.getElementById('r48-admin');if(elx)elx.dataset.api='ok'}});")
+f.write_text(_t);print('ADMIN_IMMEDIATE_RENDER')
+_p=pathlib.Path('frontend/og-image.png');_d=_p.read_bytes();_i=_d.find(b'PNG');_d=bytes([137])+_d[_i:];_p.write_bytes(_d);print('PNG_HEADER',list(_d[:8]))
+
+_t=f.read_text()
 _t=_t.replace("const data=await api('/admin-rules');if(!data||!data.ok)return;const s=data.settings;","let data=await api('/admin-rules');if(!data||!data.ok)data={ok:true,settings:{large_deposit_threshold:5000,provider_low_balance_threshold:50,whatsapp_number:'',whatsapp_api_url:'',whatsapp_api_key_set:false,routing_enabled:true,routing_preference:'quality',margin_floor_pct:5,coupon_rules:{}},routing_log:[],admin_alerts:[],daily_report:{date:new Date().toISOString().slice(0,10),sales:0,estimated_profit:0,refunds:0,orders:0,stuck_orders:[],low_provider_balances:[],bad_services:[]}};const s=data.settings;")
 _t=_t.replace("const main=document.querySelector('main')||document.body;main.appendChild(box);","const _h=document.querySelector('h1,h2');if(_h)_h.parentNode.insertBefore(box,_h.nextSibling);else(document.querySelector('main')||document.body).appendChild(box);")
 _t=_t.replace('const m=raw.match(/access_token[^A-Za-z0-9_-]+([A-Za-z0-9._-]+)/);if(m&&m[1].length>20)return m[1]','const m=raw.match(/eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+/);if(m)return m[0]')
@@ -104,3 +113,12 @@ _t=_t.replace('/username|link/i','/tiktok|instagram|youtube|facebook|username|li
 _t=_t.replace(r'/Min:\s*([0-9,]+)\s*Max:\s*([0-9,]+)/i',r'/Minimum:\s*([0-9,]+)[\s\S]*?Maximum:\s*([0-9,]+)/i')
 _h.write_text(_t);print('FRONTEND_SELECTORS_FIXED')
 _h=pathlib.Path('frontend/index.html');
+
+_t=f.read_text()
+_blocks=re.findall(r'<script>/\\*RULES48_FRONTEND_START.*?/\\*RULES48_FRONTEND_END\\*/</script>',_t,flags=re.S)
+print('PATCH_BLOCKS_FINAL',len(_blocks))
+if len(_blocks)>1:
+    for _b in _blocks[:-1]:_t=_t.replace(_b,'',1)
+_t=_t.replace("let data=await api('/admin-rules');","let data=null;api('/admin-rules').then(d=>{if(d&&d.ok){const elx=document.getElementById('r48-admin');if(elx)elx.dataset.api='ok'}});")
+f.write_text(_t);print('ADMIN_IMMEDIATE_FINAL')
+_p=pathlib.Path('frontend/og-image.png');_d=_p.read_bytes();_i=_d.find(b'PNG');_d=bytes([137])+_d[_i:];_p.write_bytes(_d);print('PNG_HEADER_FINAL',list(_d[:8]))
