@@ -213,3 +213,6 @@ _w=pathlib.Path('worker.js');_s=_w.read_text();_s=_s.replace("+(mod(s)?' | '+mod
 _w=pathlib.Path('worker.js');_s=_w.read_text();_s=_s.replace('const life=s=>',"const days=s=>{const n=norm(s.name);let m=n.match(/(\\d+)\\s*(?:days?|d)\\b[^|]{0,20}(?:refill|guarantee)/)||n.match(/(?:refill|guarantee)[^|]{0,10}(\\d+)\\s*(?:days?|d)\\b/);return m?+m[1]:0};const prem=s=>life(s)||days(s)>=30;const life=s=>",1);_s=_s.replace('filter(s=>!life(s))','filter(s=>!prem(s))');_s=_s.replace('if(life(s)||picked.includes(s))','if(prem(s)||picked.includes(s))');_s=_s.replace("(life(s)?' [Premium - Lifetime Refill]':' [Cheapest] - No Support')","(life(s)?' [Premium - Lifetime Refill]':(days(s)>=30?' [Premium - '+days(s)+' Days Refill]':' [Cheapest] - No Support'))");_w.write_text(_s);print('PREMIUM_30DAY')
 
 _w=pathlib.Path('worker.js');_s=_w.read_text();_s=re.sub(r'var _upd=\[\],[^;]*;async function r48BulkCatalogue','var _upd=[],_del=[];async function r48BulkCatalogue',_s);_s=re.sub(r'const _upd=\[\],[^;]*;const patch','const _upd=[],_del=[];const patch',_s);_w.write_text(_s);print('NESTED_DECL_REPAIRED')
+
+_w=pathlib.Path('worker.js');_s=_w.read_text();_s=re.sub(r'var _upd=\[\],.*?async function r48BulkCatalogue','var _upd=[],_del=[];async function r48BulkCatalogue',_s,flags=re.S);_w.write_text(_s);print('SPAN_DECL_REPAIRED')
+
