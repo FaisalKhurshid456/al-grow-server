@@ -192,3 +192,5 @@ _w=pathlib.Path('worker.js');_s=_w.read_text();_helpers="function r48Json(d,st=2
 _w=pathlib.Path('worker.js');_s=_w.read_text();_s=re.sub(r"if\(_upd\.length\)\{.*?S=await get\('services\?select=\*&limit=1000'\);const provs","S=await get('services?select=*&limit=1000');const provs",_s,flags=re.S);_w.write_text(_s);print('STALE_FLUSH_REMOVED')
 
 _w=pathlib.Path('worker.js');_s=_w.read_text();_s=_s.replace('async function r48BulkCatalogue','var _upd=[],_del=[];async function r48BulkCatalogue',1);_s=_s.replace("const c=norm(s.category);for(const[p,r]of[['Facebook',/facebook/],['TikTok',/tiktok/],['Instagram',/instagram/]])if(r.test(c))return p;return'Other'","return'Other'");_w.write_text(_s);print('PLAT_NAME_ONLY')
+
+_w=pathlib.Path('worker.js');_s=_w.read_text();_s=re.sub(r'function r48Json\(d,st=200\).*?async function r48BulkCatalogue','async function r48BulkCatalogue',_s,flags=re.S);_w.write_text(_s);print('DUP_HELPERS_REMOVED')
