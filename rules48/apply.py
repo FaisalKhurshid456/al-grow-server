@@ -216,3 +216,6 @@ _w=pathlib.Path('worker.js');_s=_w.read_text();_s=re.sub(r'var _upd=\[\],[^;]*;a
 
 _w=pathlib.Path('worker.js');_s=_w.read_text();_s=re.sub(r'var _upd=\[\],.*?async function r48BulkCatalogue','var _upd=[],_del=[];async function r48BulkCatalogue',_s,flags=re.S);_w.write_text(_s);print('SPAN_DECL_REPAIRED')
 
+
+_w=pathlib.Path('worker.js');_s=_w.read_text();_s=_s.replace('(body&&body.access_token)','(body&&(body.access_token||body.token||body.auth_token||body.jwt))');_w.write_text(_s);print('TOKEN_FIELDS')
+
