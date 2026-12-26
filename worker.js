@@ -1725,7 +1725,7 @@ async function sweepDuplicateDeposits(cfg, state) {
         method: 'PATCH', body: JSON.stringify({ status: 'rejected', txn_id: note }),
       });
       if (upd && upd.length) { rejected++; log('Sweep duplicate auto-reject deposit:', d.id, 'pehla:', first.id); }
-    } else if (d.status === 'approved') {
+    } else if (d.status === 'approved') { approvedDups.push({ id: d.id, first_id: first.id, amount: d.amount, user_id: d.user_id });
     }
   }
   state.dupDeposits = { rejected, approvedDups: approvedDups.length };
