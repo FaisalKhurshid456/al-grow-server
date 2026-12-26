@@ -588,7 +588,7 @@ async function refreshProviderRatesDaily(cfg, state, force) { /* AUTO TEST SYSTE
       JSON.stringify({ at: new Date().toISOString(), checked: checked, updated: updated, disabled: disabled, lines: lines }));
     await saveSetting(cfg, state, 'rate_refresh_at', new Date().toISOString());
   } catch (e) { log('Rate refresh report save fail:', e.message); }
-  const slugs = new Set(providers.map((p) => providerSlug(p.name))); mine.forEach((r) => { if (String(r.provider_service_id || '').trim() !== '' && !slugs.has(providerSlug(r.provider))) { checked++; killSvc(r, 'provider configured nahi: ' + (r.provider || 'khali')); } }); for (let i = 0; i < deadHide.length; i += 100) { try { await sb(cfg, 'services', { method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=representation' }, body: JSON.stringify(deadHide.slice(i, i + 100)) }); } catch (e) { log('AutoTest hide fail:', e.message); } } for (let i = 0; i < deadDel.length; i += 100) { const chunk = deadDel.slice(i, i + 100); try { await sb(cfg, 'services?id=in.(' + chunk.map((x) => '"' + String(x).replace(/"/g, '') + '"').join(',') + ')', { method: 'DELETE' }); deleted += chunk.length; } catch (e) { log('AutoTest delete fail:', e.message); } } try { await saveSetting(cfg, state, 'service_autotest_report_api_key_data', JSON.stringify({ at: new Date().toISOString(), checked: checked, updated: updated, hidden_dead: disabled, deleted_dead: deleted, lines: lines.slice(0, 200) })); } catch (e) { log('AutoTest report save fail:', e.message); } log('AUTO-TEST services:', 'check', checked, 'update', updated, 'dead-hide', disabled, 'dead-delete', deleted);
+  const slugs = new Set(providers.map((p) => providerSlug(p.name))); mine.forEach((r) => { if (String(r.provider_service_id || '').trim() !== '' && !slugs.has(providerSlug(r.provider))) { checked++; killSvc(r, 'provider configured nahi: ' + (r.provider || 'khali')); } }); for (let i = 0; i < deadHide.length; i += 100) { try { await sb(cfg, 'services', { method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=representation' }, body: JSON.stringify(deadHide.slice(i, i + 100)) }); } catch (e) { log('AutoTest hide fail:', e.message); } } for (let i = 0; i < deadDel.length; i += 100) { const chunk = deadDel.slice(i, i + 100); try { await sb(cfg, 'services?id=in.(' + chunk.map((x) => '"' + String(x).replace(/"/g, '') + '"').join(',') + ')', { method: 'DELETE' }); deleted += chunk.length; } catch (e) { log('AutoTest delete fail:', e.message); } } try { await saveSetting(cfg, state, 'service_autotest_report_api_key_data', JSON.stringify({ at: new Date().toISOString(), checked: checked, updated: updated, hidden_dead: disabled, deleted_dead: deleted, lines: lines.slice(0, 200) })); } catch (e) { log('AutoTest report save fail:', e.message); } log('AUTO-TEST services:', 'check', checked, 'update', updated, 'dead-hide', disabled, 'dead-delete', deleted); return { checked: checked, updated: updated, hidden_dead: disabled, deleted_dead: deleted, lines: lines.slice(0, 50) };
 }
 
 // Order cancel/fail par customer balance khud wapis (auto refund).
@@ -693,12 +693,12 @@ async function runOnce(env, forceTest) {
     log('Env vars missing hain:', cfg.missing.join(', '));
     return { ok: false, missing: cfg.missing, sentTotal: 0 };
   }
-  await sendPendingOrders(cfg, state);
+  if (forceTest) { const at = await refreshProviderRatesDaily(cfg, state, true); return { ok: true, autotest: at || null }; } /* auto-test ALAG invocation me: warna Free plan subrequest limit (50) khatam ho jati hai aur delete fail hota hai */ await sendPendingOrders(cfg, state);
   try { await saveDispatchReport(cfg, state); } catch (e) { log('Dispatch report fail:', e.message); }
   await checkProcessingOrders(cfg, state);
   // Har ghante provider balance alert, rozana rates taaza (andar time check hai)
   try { await checkProviderBalancesHourly(cfg, state); } catch (e) { log('Provider balance hourly fail:', e.message); }
-  try { await refreshProviderRatesDaily(cfg, state, forceTest); } catch (e) { log('Service auto-test fail:', e.message); }
+  /* service auto-test yahan NAHI: alag invocation (cron minute 7 har 6 ghante, ya /run?test=1) warna subrequest limit khatam */
   try { await weeklyBackupNote(cfg, state); } catch (e) { log('Backup note fail:', e.message); }
   try { await checkDepositReminders(cfg, state); } catch (e) { log('Deposit reminder fail:', e.message); }
   try { await sweepDuplicateDeposits(cfg, state); } catch (e) { log('Duplicate deposit sweep fail:', e.message); }
@@ -1751,7 +1751,7 @@ async function weeklyBackupNote(cfg, state) {
 export default {
   // Cron trigger — har minute
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(runOnce(env).catch((e) => log('Scheduled error:', e.message)));
+    const nowD = new Date(); const isAutoTestMinute = nowD.getUTCMinutes() === 7 && nowD.getUTCHours() % 6 === 0; ctx.waitUntil(runOnce(env, isAutoTestMinute).catch((e) => log('Scheduled error:', e.message))); /* har 6 ghante auto-test apni alag invocation me */
   },
 
   // Health check / manual test — browser me worker URL kholen
