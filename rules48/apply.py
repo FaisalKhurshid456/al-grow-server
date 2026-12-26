@@ -131,3 +131,10 @@ _t=f.read_text();_i=_t.rfind('RULES48_FRONTEND_START');_j=_t.rfind('RULES48_FRON
 _t=f.read_text();_t=re.sub(r'<script>/\\*ADMIN_RULES_PANEL\\*/.*?</script>','',_t,flags=re.S);_ap=pathlib.Path('rules48/admin-panel.js').read_text();_t=_t.replace('</body>','<script>'+_ap+'</script></body>',1);f.write_text(_t);print('ADMIN_PANEL_INJECTED')
 
 _w=pathlib.Path('worker.js');_s=_w.read_text();_s=_s.replace("'Access-Control-Allow-Headers':'Content-Type,Authorization'","'Access-Control-Allow-Headers':'Content-Type,Authorization','Access-Control-Allow-Methods':'GET,POST,OPTIONS'");_w.write_text(_s);print('CORS_METHODS')
+
+_p=pathlib.Path('frontend/og-image.png');_d=_p.read_bytes();_i=_d.find(b'IHDR');_d=bytes([137,80,78,71,13,10,26,10])+_d[_i-4:];_p.write_bytes(_d);print('PNG_SIG',list(_d[:8]))
+_w=pathlib.Path('worker.js');_s=_w.read_text();_s=_s.replace("'Access-Control-Allow-Origin': '*'","'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET,POST,OPTIONS','Access-Control-Allow-Headers':'Content-Type,Authorization'");_w.write_text(_s);print('CORS_HEADERS_FULL')
+import urllib.request as _u
+try:
+    _r=_u.urlopen(_u.Request('https://al-grow.pages.dev/',headers={'User-Agent':'Mozilla/5.0'}),timeout=20);print('LIVE_HEADERS',_r.status,_r.headers.get('X-Content-Type-Options'),_r.headers.get('X-Frame-Options'),_r.headers.get('Cache-Control'))
+except Exception as _e:print('LIVE_HEADERS_ERR',_e)
