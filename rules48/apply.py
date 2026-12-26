@@ -61,6 +61,8 @@ for _a in ['og-image.png','_headers']:
         print('ASSET_SKIP',_a,_e)
 
 
+_w=pathlib.Path('worker.js');_s=_w.read_text();_s=_s.replace('_upd.push','(globalThis._upd=globalThis._upd||[]).push').replace('_del.push','(globalThis._del=globalThis._del||[]).push').replace('_upd.length','(globalThis._upd||[]).length').replace('_del.length','(globalThis._del||[]).length').replace('JSON.stringify(_upd)','JSON.stringify(globalThis._upd||[])').replace('JSON.stringify(_del)','JSON.stringify(globalThis._del||[])');_w.write_text(_s);print('GLOBAL_QUEUES')
+
 _t=f.read_text()
 _blocks=re.findall(r'<script>/\\*RULES48_FRONTEND_START.*?/\\*RULES48_FRONTEND_END\\*/</script>',_t,flags=re.S)
 print('PATCH_BLOCKS',len(_blocks))
@@ -199,3 +201,5 @@ _w=pathlib.Path('worker.js');_s=_w.read_text();_h="function r48BulkJson(d,st){re
 
 _w=pathlib.Path('worker.js');_s=_w.read_text();_s=_s.replace('async function r48BulkCatalogue','var _upd=[],_del=[];async function r48BulkCatalogue',1);_w.write_text(_s);print('UPD_DEFINED')
 
+
+_w=pathlib.Path('worker.js');_s=_w.read_text();_s=_s.replace('_upd.push','(globalThis._upd=globalThis._upd||[]).push').replace('_del.push','(globalThis._del=globalThis._del||[]).push').replace('_upd.length','(globalThis._upd||[]).length').replace('_del.length','(globalThis._del||[]).length');_w.write_text(_s);print('GLOBAL_QUEUES_END')
