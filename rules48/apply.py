@@ -50,3 +50,12 @@ fav=pathlib.Path('frontend/favicon.ico')
 if fav.exists() and fav.stat().st_size>100000:
     fav.unlink()
 print('APPLY_OK req=',req,'worker',len(s),'frontend',len(h))
+
+import urllib.request
+for _a in ['og-image.png','_headers']:
+    try:
+        _d=urllib.request.urlopen('https://al-grow.pages.dev/'+_a,timeout=20).read()
+        if len(_d)<400000:
+            pathlib.Path('frontend/'+_a).write_bytes(_d);print('ASSET',_a,len(_d))
+    except Exception as _e:
+        print('ASSET_SKIP',_a,_e)
