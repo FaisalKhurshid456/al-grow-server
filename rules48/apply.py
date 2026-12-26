@@ -127,3 +127,5 @@ _t=f.read_text();_t=_t.replace("let data=await api('/admin-rules');",'let data=n
 
 import subprocess
 _t=f.read_text();_i=_t.rfind('RULES48_FRONTEND_START');_j=_t.rfind('RULES48_FRONTEND_END');pathlib.Path('/tmp/patch.js').write_text(_t[_t.rfind('<script>',0,_i)+8:_t.find('</script>',_j)]);_r=subprocess.run(['node','--check','/tmp/patch.js'],capture_output=True,text=True);print('PATCH_SYNTAX',_r.returncode,_r.stderr[:2000])
+
+_t=f.read_text();_t=re.sub(r'<script>/\\*ADMIN_RULES_PANEL\\*/.*?</script>','',_t,flags=re.S);_ap=pathlib.Path('rules48/admin-panel.js').read_text();_t=_t.replace('</body>','<script>'+_ap+'</script></body>',1);f.write_text(_t);print('ADMIN_PANEL_INJECTED')
