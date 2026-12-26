@@ -1815,7 +1815,7 @@ if(['/rules-info','/rules-action','/admin-rules'].includes(url.pathname))return 
   },
 };
 // RULES48_START Faisal rules except 10 and 38 (intentionally not implemented)
-function r48Json(o,s){return new Response(JSON.stringify(o),{status:s||200,headers:{'Content-Type':'application/json','Access-Control-Allow-Origin':'*','Access-Control-Allow-Headers':'Content-Type,Authorization'}})}
+function r48Json(o,s){return new Response(JSON.stringify(o),{status:s||200,headers:{'Content-Type':'application/json','Access-Control-Allow-Origin':'*','Access-Control-Allow-Headers':'Content-Type,Authorization','Access-Control-Allow-Methods':'GET,POST,OPTIONS'}})}
 function r48Num(v,d){const n=Number(v);return Number.isFinite(n)?n:(d||0)}
 function r48Parse(v,d){try{const x=typeof v==='string'?JSON.parse(v):v;return x==null?d:x}catch(e){return d}}
 async function r48Auth(cfg,req,body){const tok=(body&&body.access_token)||((req.headers.get('Authorization')||'').replace(/^Bearer\s+/i,''));if(!tok)return null;try{const r=await fetch(cfg.SUPABASE_URL+'/auth/v1/user',{headers:{apikey:cfg.SUPABASE_SERVICE_KEY,Authorization:'Bearer '+tok}});if(!r.ok)return null;const u=await r.json();return u&&u.id?u:null}catch(e){return null}}
