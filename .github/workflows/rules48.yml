@@ -1,0 +1,30 @@
+name: rules48
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/rules48.yml','rules48/**']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch live frontend and audit (rule 50 pre-deploy tests)
+        run: |
+          set -e
+          mkdir -p frontend
+          curl -fsSL https://al-grow.pages.dev/ -o frontend/index.html
+          for f in robots.txt sitemap.xml favicon.ico manifest.json; do curl -fsSL "https://al-grow.pages.dev/$f" -o "frontend/$f" || rm -f "frontend/$f"; done
+          ls -la frontend; wc -c frontend/index.html
+          grep -oiE 'https://[a-z0-9.-]+(workers\.dev|supabase\.co)[a-z0-9./_-]*' frontend/index.html | sort -u | head -20
+          grep -oiE '(login|deposit|order|place order|add funds)' frontend/index.html | sort | uniq -c
+          node --check worker.js && echo WORKER_SYNTAX_OK
+          grep -c 'rules48' frontend/index.html || true
+      - name: Commit fetched frontend
+        run: |
+          git config user.name 'al-grow-rules'
+          git config user.email 'actions@github.com'
+          git add frontend
+          git diff --cached --quiet || git commit -m 'Fetch latest live frontend for rules implementation'
+          git push
