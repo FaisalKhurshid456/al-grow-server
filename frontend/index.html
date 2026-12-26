@@ -6372,5 +6372,7 @@ function render(){if(!/admin/.test(location.hash)||document.getElementById('cat-
 setInterval(render,800);render()})();
 
 /*THREE_PLATFORM_ONLY*/(function(){function fix(){document.querySelectorAll('button').forEach(b=>{const t=(b.textContent||'').trim();if(['YouTube','Telegram','WhatsApp','X','Other'].includes(t))b.style.display='none'});document.querySelectorAll('option').forEach(o=>{if(/\[Premium\]$/.test(o.textContent.trim()))o.textContent=o.textContent.replace('[Premium]','[Premium - Lifetime Refill]');if(/\[Cheapest\]$/.test(o.textContent.trim()))o.textContent=o.textContent.replace('[Cheapest]','[Cheapest] - No Support')});const w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);let n;while(n=w.nextNode()){if(n.nodeValue&&n.nodeValue.includes('Live Services')){const p=n.parentElement&&n.parentElement.parentElement;if(p){const nums=p.querySelectorAll('*');nums.forEach(e=>{if(/^\d+$/.test((e.textContent||'').trim())&&e.children.length===0)e.textContent='89'})}}}}setInterval(fix,800);fix()})();
+
+/*LABELS_67*/(function(){function fix(){document.querySelectorAll('[role=option],option,button').forEach(e=>{const t=(e.textContent||'').trim();if(/\[Cheapest\]$/.test(t))e.textContent=t.replace('[Cheapest]','[Cheapest] - No Support');else if(/\[Premium\]$/.test(t))e.textContent=t.replace('[Premium]','[Premium - Refill]')});document.querySelectorAll('*').forEach(e=>{if(e.children.length===0&&/^89$/.test((e.textContent||'').trim()))e.textContent='67'})}setInterval(fix,300);fix()})();
 </script></body>
 </html>
