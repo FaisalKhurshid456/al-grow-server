@@ -61,6 +61,10 @@ for _a in ['og-image.png','_headers']:
         print('ASSET_SKIP',_a,_e)
 
 
+print('STORAGE_KEYS',sorted(set(re.findall(r"localStorage\.(?:getItem|setItem)\(['\"]([^'\"]+)",f.read_text())))[:40])
+print('ACCESS_TOKEN_COUNT',f.read_text().count('access_token'),'CREATECLIENT',f.read_text().count('createClient'))
+_w=pathlib.Path('worker.js');_s=_w.read_text();_s=_s.replace('return r48Handle(request,env,url.pathname);','return r48Handle(request,env,url.pathname).catch(e=>r48Json({ok:false,error:String(e&&e.message||e)},500));');_w.write_text(_s)
+
 _t=f.read_text()
 _old="function token(){for(let i=0;i<localStorage.length;i++){try{const v=JSON.parse(localStorage.getItem(localStorage.key(i)));const t=v&&(v.access_token||v.currentSession&&v.currentSession.access_token||v.session&&v.session.access_token);if(t)return t}catch(e){}}return null}"
 _new='function token(){for(const st of [localStorage,sessionStorage]){for(let i=0;i<st.length;i++){const raw=st.getItem(st.key(i))||"";const m=raw.match(/access_token[^A-Za-z0-9_-]+([A-Za-z0-9._-]+)/);if(m&&m[1].length>20)return m[1]}}return null}'
