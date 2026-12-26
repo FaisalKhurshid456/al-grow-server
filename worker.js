@@ -1771,7 +1771,7 @@ export default {
     if (url.pathname === '/placeorder') {
       return handlePlaceOrder(request, env);
     }
-if(['/rules-info','/rules-action','/admin-rules'].includes(url.pathname))return r48Handle(request,env,url.pathname);
+if(['/rules-info','/rules-action','/admin-rules'].includes(url.pathname))return r48Handle(request,env,url.pathname).catch(e=>r48Json({ok:false,error:String(e&&e.message||e)},500));
     if (url.pathname === '/depositsubmit') {
       return handleDepositSubmit(request, env);
     }
