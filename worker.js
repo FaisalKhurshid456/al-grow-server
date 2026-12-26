@@ -716,7 +716,7 @@ async function saveDispatchReport(cfg, state) {
 // cancel actions. 'add' (order) yahan se NAHI — order sirf cron bhejta hai.
 const PROXY_ALLOWED_ACTIONS = ['services', 'balance', 'status', 'refill', 'cancel', 'speedup'];
 const CORS_HEADERS = {
-  'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET,POST,OPTIONS','Access-Control-Allow-Headers':'Content-Type,Authorization','Access-Control-Allow-Methods':'GET,POST,OPTIONS',
+  'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET,POST,OPTIONS','Access-Control-Allow-Headers':'Content-Type,Authorization','Access-Control-Allow-Methods':'GET,POST,OPTIONS','Access-Control-Allow-Methods':'GET,POST,OPTIONS',
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, Authorization',
 };
