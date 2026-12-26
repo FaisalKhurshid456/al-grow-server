@@ -182,3 +182,5 @@ _w=pathlib.Path('worker.js');_s=_w.read_text();_s=_s.replace("'/catalogue-cleanu
 _w=pathlib.Path('worker.js');_s=_w.read_text();_s=re.sub(r'async function r48Catalogue.*?async function r48BulkCatalogue','async function r48BulkCatalogue',_s,flags=re.S);_parts=_s.split('async function r48BulkCatalogue');
 if len(_parts)>2:_s=_parts[0]+'async function r48BulkCatalogue'+_parts[-1]
 _s=_s.replace('const _pn=','var _pn=');_w.write_text(_s);print('WORKER_DEDUPED',_s.count('r48BulkCatalogue'))
+
+_w=pathlib.Path('worker.js');_s=_w.read_text();_s=_s.replace('const byPlatform=','var byPlatform=');_w.write_text(_s);print('BYPLATFORM_VAR')
