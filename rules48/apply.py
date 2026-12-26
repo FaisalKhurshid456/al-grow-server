@@ -26,10 +26,10 @@ mod='\n'.join(lines)+'\n'
 # hooks
 m=re.search(r'async fetch\((\w+)',s)
 req=m.group(1) if m else 'request'
-anchor=re.search(r"[^\n]*deposit-submit[^\n]*\n",s)
+anchor=re.search(r"[^\n]*depositsubmit[^\n]*\n",s)
 if not anchor:
     print('ANCHOR deposit-submit not found');sys.exit(1)
-hook=f"if(['/rules-info','/rules-action','/admin-rules'].includes(path))return r48Handle({req},env,path);\n"
+hook=f"if(['/rules-info','/rules-action','/admin-rules'].includes(url.pathname))return r48Handle({req},env,url.pathname);\n"
 s=s[:anchor.start()]+hook+s[anchor.start():]
 if 'async function runOnce' in s:
     s=re.sub(r'(async function runOnce\([^)]*\)\s*\{)',r'\1try{await r48Cron(cfg)}catch(e){}',s,count=1)
