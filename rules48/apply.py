@@ -178,3 +178,7 @@ _w=pathlib.Path('worker.js');_s=_w.read_text();_s=_s.replace('top10:[...items].f
 _w=pathlib.Path('worker.js');_s=_w.read_text();_s=_s.replace('Object.keys(groups).indexOf(g)%20','Object.keys(groups).indexOf(g)%40').replace('S.indexOf(s)%20','S.indexOf(s)%40').replace("const provs=await get('providers?select=*');","if(globalThis.__chunk<39)return{ok:true,before,deleted,newlyHidden,keptActive:kept,failed,after:audit()};const provs=await get('providers?select=*');");_w.write_text(_s);_t=f.read_text();_t=_t.replace('chunk<20','chunk<40').replace("'/20...')","'/40...')");f.write_text(_t);print('CHUNKS_40')
 
 _w=pathlib.Path('worker.js');_s=_w.read_text();_s=_s.replace("'/catalogue-cleanup']","'/catalogue-cleanup','/catalogue-cleanup2']");_s=_s.replace("const _r48BulkOrig=r48Handle;r48Handle=async function(req,env,path){if(path!=='/catalogue-cleanup')","const _r48BulkOrig=r48Handle;r48Handle=async function(req,env,path){if(path!=='/catalogue-cleanup2')");_w.write_text(_s);_t=f.read_text();_t=_t.replace('/catalogue-cleanup','/catalogue-cleanup2');f.write_text(_t);print('BULK_ROUTE2')
+
+_w=pathlib.Path('worker.js');_s=_w.read_text();_s=re.sub(r'async function r48Catalogue.*?async function r48BulkCatalogue','async function r48BulkCatalogue',_s,flags=re.S);_parts=_s.split('async function r48BulkCatalogue');
+if len(_parts)>2:_s=_parts[0]+'async function r48BulkCatalogue'+_parts[-1]
+_s=_s.replace('const _pn=','var _pn=');_w.write_text(_s);print('WORKER_DEDUPED',_s.count('r48BulkCatalogue'))
