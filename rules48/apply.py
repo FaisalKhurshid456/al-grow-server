@@ -1,0 +1,52 @@
+import re,pathlib,sys
+w=pathlib.Path('worker.js');s=w.read_text()
+s=re.sub(r'// RULES48_START.*?// RULES48_END\n?','',s,flags=re.S)
+s=s.replace("if(['/rules-info','/rules-action','/admin-rules'].includes(path))return r48Handle(REQUEST,env,path);\n",'')
+# remove any previous hook lines
+s=re.sub(r"if\(\['/rules-info'[^\n]*r48Handle[^\n]*\n",'',s)
+s=s.replace('try{await r48Cron(cfg)}catch(e){}','')
+mod=pathlib.Path('rules48/worker-append.js').read_text()
+mod=mod.replace('cfg.url','cfg.SUPABASE_URL').replace('cfg.key','cfg.SUPABASE_SERVICE_KEY')
+mod=mod.replace('loadSettingsMap(cfg)','loadSettingsMap(cfg,{})')
+mod=mod.replace('saveSetting(cfg,','saveSetting(cfg,{},')
+mod=mod.replace('resolveProvider(cfg,','resolveProvider(cfg,{},')
+mod=mod.replace('async function r48Cron(cfg){const settings','async function r48Cron(cfg){if(globalThis.__r48Last&&Date.now()-globalThis.__r48Last<3600e3)return{ok:true,skipped:true};globalThis.__r48Last=Date.now();const settings')
+mod=mod.replace("const res=await providerCall(prov,{action:body.action,order:o.provider_order_id});return r48Json({ok:!!res.ok,provider_response:res.data||res.error||null})","try{const res=await providerCall(cfg,{action:body.action,order:o.provider_order_id},prov);return r48Json({ok:!(res&&res.error),provider_response:res})}catch(e){return r48Json({ok:false,error:String(e&&e.message||e)},502)}")
+mod=mod.replace("const res=await providerCall(prov,{action:'add',service:cand.provider_service_id||cand.id,link:o.link,quantity:o.quantity});if(res&&res.ok&&res.data&&(res.data.order||res.data.id))","let res=null,resErr='';try{res=await providerCall(cfg,{action:'add',service:cand.provider_service_id||cand.id,link:o.link,quantity:o.quantity},prov)}catch(e){resErr=String(e&&e.message||e)}if(res&&(res.order||res.id))")
+mod=mod.replace("String(res.data.order||res.data.id)","String(res.order||res.id)")
+mod=mod.replace("String((res&&res.error)||'')","String(resErr||(res&&res.error)||'')")
+mod=mod.replace("String((res&&res.error)||'error')","String(resErr||(res&&res.error)||'error')")
+lines=[]
+for line in mod.splitlines():
+    if "method:'PATCH'" in line and 'body:{' in line:
+        line=line.replace('body:{','body:JSON.stringify({',1)
+        line=line.replace('}}).catch','})}).catch').replace('}});','})});')
+    lines.append(line)
+mod='\n'.join(lines)+'\n'
+# hooks
+m=re.search(r'async fetch\((\w+)',s)
+req=m.group(1) if m else 'request'
+anchor=re.search(r"[^\n]*deposit-submit[^\n]*\n",s)
+if not anchor:
+    print('ANCHOR deposit-submit not found');sys.exit(1)
+hook=f"if(['/rules-info','/rules-action','/admin-rules'].includes(path))return r48Handle({req},env,path);\n"
+s=s[:anchor.start()]+hook+s[anchor.start():]
+if 'async function runOnce' in s:
+    s=re.sub(r'(async function runOnce\([^)]*\)\s*\{)',r'\1try{await r48Cron(cfg)}catch(e){}',s,count=1)
+else:
+    print('runOnce anchor missing');sys.exit(1)
+s=s.rstrip()+'\n'+mod
+w.write_text(s)
+# frontend
+f=pathlib.Path('frontend/index.html');h=f.read_text()
+h=re.sub(r'<script>/\*RULES48_FRONTEND_START.*?/\*RULES48_FRONTEND_END\*/</script>','',h,flags=re.S)
+patch=pathlib.Path('rules48/frontend-patch.js').read_text()
+if '</body>' not in h:
+    print('no </body>');sys.exit(1)
+h=h.replace('</body>','<script>'+patch+'</script></body>',1)
+f.write_text(h)
+# remove bogus favicon fallback copy
+fav=pathlib.Path('frontend/favicon.ico')
+if fav.exists() and fav.stat().st_size>100000:
+    fav.unlink()
+print('APPLY_OK req=',req,'worker',len(s),'frontend',len(h))
