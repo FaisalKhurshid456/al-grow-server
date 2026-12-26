@@ -19,7 +19,7 @@ mod=mod.replace("String((res&&res.error)||'error')","String(resErr||(res&&res.er
 lines=[]
 for line in mod.splitlines():
     if "method:'PATCH'" in line and 'body:{' in line:
-        line=line.replace('body:{','body:JSON.stringify({',1)
+        line=line.replace('body:{','body:JSON.stringify({')
         line=line.replace('}}).catch','})}).catch').replace('}});','})});')
     lines.append(line)
 mod='\n'.join(lines)+'\n'
