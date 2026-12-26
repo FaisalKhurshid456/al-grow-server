@@ -1052,6 +1052,11 @@ body[data-theme="neon"] #fastAdBar.offer-mode{background:linear-gradient(90deg,#
           <input id="qtySlider" type="range" min="10" max="100000" value="1000" step="10" oninput="syncQty('slider')">
           <div class="minmax"><span id="minLabel">Minimum: 10</span><span id="maxLabel">Maximum: 100,000</span></div>
         </div>
+        <div id="customCommentsWrap" style="display:none">
+          <label>Apne Comments Likhein (har line me ek comment)</label>
+          <textarea id="customCommentsInput" rows="6" placeholder="Bohat khoobsurat video hai&#10;MashaAllah zabardast&#10;Dil khush kar diya" oninput="syncCustomComments()"></textarea>
+          <p class="sub" style="margin:6px 0 0" id="customCommentsInfo">Ye custom comments service hai — jitni quantity hai utne comments likhein, har line me ek comment. Bina comments ke order nahi hoga.</p>
+        </div>
         <div class="charge-box">
           <div style="font-size:13px;color:var(--muted);font-weight:700">CHARGE</div>
           <div class="amt" id="chargeAmt">Rs 0.00</div>
@@ -1165,7 +1170,7 @@ body[data-theme="neon"] #fastAdBar.offer-mode{background:linear-gradient(90deg,#
 
     <!-- MASS ORDER -->
     <section class="page" id="page-mass">
-      <h2 class="page-h">Mass Order</h2><p class="sub">Ek saath kai orders: har line me <b>service_id | link | quantity</b> likhein.</p>
+      <h2 class="page-h">Mass Order</h2><p class="sub">Ek saath kai orders: har line me <b>service_id | link | quantity</b> likhein. Custom comments service ke liye chautha hissa bhi likhein: <b>service_id | link | quantity | comment1; comment2; comment3</b> (comments ki tadaad quantity ke barabar ho).</p>
       <div class="card">
         <label>Orders (ek line = ek order)</label>
         <textarea id="massInput" rows="8" placeholder="1002 | https://www.tiktok.com/@username | 1000&#10;2003 | https://www.instagram.com/username | 500"></textarea>
@@ -1183,7 +1188,7 @@ body[data-theme="neon"] #fastAdBar.offer-mode{background:linear-gradient(90deg,#
         <div style="display:flex;gap:10px"><input id="myApiKey" readonly placeholder="Login karke key generate karein" style="flex:1"><button class="btn btn-outline" onclick="copyApiKey()">Copy</button></div>
         <button class="btn btn-big" onclick="generateApiKey()">🔑 Nayi API Key Generate Karein</button>
         <p class="sub" style="margin-top:12px;line-height:1.7">API Endpoint: <b>https://al-grow.pages.dev/api/v2</b> (server setup ke baad active hoga)<br>
-        Method: POST &nbsp;•&nbsp; Parameters: <b>key</b>, <b>action</b> (add / status / balance / services), <b>service</b>, <b>link</b>, <b>quantity</b><br>
+        Method: POST &nbsp;•&nbsp; Parameters: <b>key</b>, <b>action</b> (add / status / balance / services), <b>service</b>, <b>link</b>, <b>quantity</b>, <b>comments</b> (custom comments service ke liye lazmi — har line me ek comment, tadaad quantity ke barabar)<br>
         ⚠️ API key kisi ko na dein — jis ke paas key hogi wo aap ke balance se order kar sakega.</p>
       </div>
     </section>
@@ -1950,6 +1955,17 @@ function isMissingDbErr(err){
 }
 // Order: pehle atomic RPC, database function ghayab ho to worker rasta
 async function rpcPlaceOrder(args){
+  if(args && args.p_comments){
+    try{
+      const {data:sess}=await supabaseClient.auth.getSession();
+      const token=(sess&&sess.session&&sess.session.access_token)||'';
+      if(!token) return {data:null,error:new Error('Pehle Login karein')};
+      const res=await fetch(WORKER_BASE+'/placeorder',{method:'POST',headers:{'Content-Type':'text/plain','Authorization':'Bearer '+token},body:JSON.stringify(args)});
+      const data=await res.json().catch(()=>null);
+      if(res.ok&&data&&data.ok&&data.order) return {data:data.order,error:null};
+      return {data:null,error:new Error((data&&data.error)||'Order nahi ho saka — kuch dair baad dobara try karein')};
+    }catch(e){ return {data:null,error:new Error('Order nahi ho saka — kuch dair baad dobara try karein')}; }
+  }
   const r=await supabaseClient.rpc('place_order',args);
   if(!r.error) return r;
   if(!isMissingDbErr(r.error)) return r;
@@ -2262,6 +2278,9 @@ function pickService(id){
   onServiceChange();
 }
 function currentService(){ return SERVICES.find(s=>s.id==$('serviceSelect').value) || null; }
+function isCustomCommentService(s){ if(!s) return false; const t=((s.name||'')+' '+(s.category||'')).toLowerCase(); return /custom\s*comments?/.test(t) && !/comment\s*likes?/.test(t); }
+function customCommentLines(){ const el=$('customCommentsInput'); return el?el.value.split('\n').map(x=>x.trim()).filter(Boolean):[]; }
+function syncCustomComments(){ const s=currentService(); if(!s||!isCustomCommentService(s)) return; const lines=customCommentLines(); if(lines.length){ $('qtyInput').value=lines.length; const sl=$('qtySlider'); if(sl) sl.value=Math.max(s.min,Math.min(Math.min(s.max,200000),lines.length)); } const info=$('customCommentsInfo'); if(info) info.textContent='Comments: '+lines.length+' — quantity bhi '+lines.length+' ho gayi hai. Minimum '+s.min.toLocaleString()+' comments chahiyein, har line me ek comment.'; updateCharge(); }
 function onServiceChange(){
   if(typeof updateServiceBtn==='function') updateServiceBtn();
   const s = currentService();
@@ -2275,7 +2294,8 @@ function onServiceChange(){
   let q = parseInt($('qtyInput').value)||s.min;
   q = Math.max(s.min, Math.min(s.max, q));
   $('qtyInput').value = q; slider.value = Math.min(q, slider.max);
-  updateCharge();
+  const _ccw=$('customCommentsWrap'); if(_ccw) _ccw.style.display=isCustomCommentService(s)?'block':'none';
+  if(isCustomCommentService(s)) syncCustomComments(); else updateCharge();
 }
 function syncQty(from){
   const s = currentService(); if(!s) return;
@@ -2304,6 +2324,13 @@ async function placeOrder(){
   const _linkErr=validateOrderLink(s,link);
   if(_linkErr==='private'){ toast('⚠️ Ye link theek nahi lag raha — public account/post ka sahi link dein'); $('linkInput').focus(); return; }
   if(_linkErr && !confirm('⚠️ '+_linkErr+'\n\nPhir bhi order kar dein? Ghalat link par gaya order wapas nahi hota.')) return;
+  let _comments='';
+  if(isCustomCommentService(s)){
+    const _lines=customCommentLines();
+    if(!_lines.length){ toast('Pehle apne comments likhein — har line me ek comment. Bina comments ke ye order nahi hoga.'); const _el=$('customCommentsInput'); if(_el) _el.focus(); return; }
+    if(_lines.length!==q){ toast('Comments '+_lines.length+' hain lekin quantity '+q+' hai — dono barabar rakhein.'); return; }
+    _comments=_lines.join('\n');
+  }
   const _qRaw=String($('qtyInput').value).trim();
   if(!/^\d+$/.test(_qRaw) || q < s.min || q > s.max){ toast(`Quantity poora number rakhein, ${s.min.toLocaleString()} se ${s.max.toLocaleString()} ke darmiyan`); $('qtyInput').focus(); return; }
   const _dup=orders.find(o=>String(o.service_id)===String(s.id)&&String(o.link||'').trim().toLowerCase()===link.toLowerCase()&&o.created_at&&(Date.now()-Date.parse(o.created_at))<10*60*1000&&String(o.status).toLowerCase()!=='cancelled');
@@ -2328,7 +2355,8 @@ async function placeOrder(){
   let data,error;
   try{
     ({data,error} = await rpcPlaceOrder({
-      p_service_id:String(s.id), p_service_name:s.name, p_link:link, p_quantity:q, p_charge:charge
+      p_service_id:String(s.id), p_service_name:s.name, p_link:link, p_quantity:q, p_charge:charge,
+      ...(_comments?{p_comments:_comments}:{})
     }));
   }catch(e){ error=e; }
   _placingOrder=false;
@@ -3924,8 +3952,14 @@ async function submitMassOrder(){
     const svc=SERVICES.find(x=>String(x.id)===String(parts[0])||displayServiceId(x)===String(parts[0]));
     const link=parts[1]||'', qty=parseInt(parts[2])||0;
     if(!svc||!/^https?:\/\//i.test(link)||qty<svc.min||qty>svc.max){ fail.push(line); continue; }
+    let _mc='';
+    if(isCustomCommentService(svc)){
+      const _ml=(parts.slice(3).join('|')||'').split(';').map(x=>x.trim()).filter(Boolean);
+      if(_ml.length!==qty){ fail.push(line+' — custom comments '+_ml.length+' hain, quantity '+qty+' hai, dono barabar rakhein (service_id | link | quantity | comment1; comment2)'); continue; }
+      _mc=_ml.join('\n');
+    }
     const charge=Math.round(svc.rs*qty/1000*(1-myDiscountPct().pct/100)*100)/100;
-    const {error}=await rpcPlaceOrder({p_service_id:String(svc.id),p_service_name:svc.name,p_link:link,p_quantity:qty,p_charge:charge});
+    const {error}=await rpcPlaceOrder({p_service_id:String(svc.id),p_service_name:svc.name,p_link:link,p_quantity:qty,p_charge:charge,...(_mc?{p_comments:_mc}:{})});
     if(error) fail.push(line+' — '+friendlyErr(error)); else ok++;
   }
   await loadProfile(); await loadOrders();
