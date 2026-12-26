@@ -146,3 +146,6 @@ print('ADMIN_PANEL_COPIES',len(_parts)-1)
 if len(_parts)>2:
     _t=_parts[0]+'<script>/*ADMIN_RULES_PANEL*/'+_parts[-1]
 f.write_text(_t);print('ADMIN_PANEL_DEDUPED')
+
+_t=f.read_text();_t=_t.replace("orders?select=*&order=created_at.desc&limit=500","orders?select=id,service_id,charge,status,created_at&order=created_at.desc&limit=500");_t=_t.replace("settings?select=*","settings?select=key,value");f.write_text(_t);print('REPORT_NARROW')
+_t=f.read_text();_t=_t.replace('const w=await workerApi(body);if(w&&w.ok)return w;','const w=null;');_t=_t.replace('return await sbReport()',"return await Promise.race([sbReport(),new Promise((_,rj)=>setTimeout(()=>rj(new Error('report timeout')),12000))])");f.write_text(_t);print('REPORT_DIRECT_SB')
