@@ -8,3 +8,5 @@ PROVIDER_API_URL = "https://paksocialsmm.com/api/v2"
 
 [triggers]
 crons = ["* * * * *"]
+[observability]
+enabled = true
