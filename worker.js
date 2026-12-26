@@ -273,20 +273,10 @@ async function sendPendingOrders(cfg, state) {
 }
 
 // ---------- Processing orders ka status provider se check karo ----------
-function mapProviderStatus(s) {
-  const v = String(s || '').toLowerCase();
-  if (v.includes('complete')) return 'completed';
-  if (v.includes('partial')) return 'partial';
-  if (v.includes('cancel')) return 'cancelled';
-  if (v.includes('refund')) return 'cancelled';
-  return 'processing';
-}
+function mapProviderStatus(s, remains) { /* STRICT: sirf provider ka exact Completed hi panel me Completed hoga. 'Incomplete'/'Not completed' me 'complete' substring hai, pehle ye galti se Completed ban jata tha. Unknown status bhi Completed NAHI. */ const v = String(s || '').trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').replace(/\.+$/, ''); if (['completed','complete','done','finished','success','successful'].includes(v)) { const r = Number(remains); if (Number.isFinite(r) && r > 0) return 'processing'; return 'completed'; } if (['partial','partially completed','partial complete'].includes(v)) return 'partial'; if (['cancelled','canceled','cancel','refunded','refund'].includes(v)) return 'cancelled'; return 'processing'; }
 
 async function checkProcessingOrders(cfg, state) {
-  const orders = await sb(cfg,
-    'orders?status=eq.processing&provider_order_id=not.is.null&order=created_at.asc&limit=50' +
-    '&select=id,service_id,provider_order_id,user_id,charge,quantity'
-  );
+  const procOrders = await sb(cfg, 'orders?status=eq.processing&provider_order_id=not.is.null&order=created_at.asc&limit=50&select=id,status,service_id,provider_order_id,user_id,charge,quantity'); const doneOrders = await sb(cfg, 'orders?status=eq.completed&provider_order_id=not.is.null&order=created_at.desc&limit=30&select=id,status,service_id,provider_order_id,user_id,charge,quantity'); const orders = [...(procOrders || []), ...(doneOrders || [])]; /* recent Completed bhi dobara verify: provider complete na kare to panel Completed nahi rahega, same status par wapis */
   for (const order of orders || []) {
     try {
       // Status bhi usi provider se poochho jis par order gaya tha
@@ -303,13 +293,13 @@ async function checkProcessingOrders(cfg, state) {
         continue;
       }
       const data = await providerCall(cfg, { action: 'status', order: String(order.provider_order_id) }, provider);
-      const next = mapProviderStatus(data && data.status);
+      const next = mapProviderStatus(data && data.status, data && data.remains); /* provider status + remains dono match hon tabhi Completed */ if (order.status === 'completed' && next !== 'completed') log('Order #' + order.id + ' REVERT completed -> ' + next + ' (provider status: ' + (data && data.status) + ', remains: ' + (data && data.remains) + ')');
       if (next === 'cancelled') {
         const st = await loadSettingsMap(cfg, state);
         if (featOnW(st, 'feat_auto_refund')) {
           await refundCancelledOrder(cfg, state, order);
         } else {
-          await sb(cfg, 'orders?id=eq.' + order.id + '&status=eq.processing', {
+          await sb(cfg, 'orders?id=eq.' + order.id + '&status=in.(processing,completed)', {
             method: 'PATCH', body: JSON.stringify({ status: 'cancelled' }),
           });
           log('Order #' + order.id + ' cancelled (auto refund band hai — admin manual refund kare)');
@@ -317,7 +307,7 @@ async function checkProcessingOrders(cfg, state) {
       } else if (next === 'partial') {
         const st = await loadSettingsMap(cfg, state);
         await refundPartialOrder(cfg, state, order, data, featOnW(st, 'feat_auto_refund'));
-      } else if (next !== 'processing') {
+      } else if (next !== order.status) { /* completed->processing revert bhi yahin hoga */
         await sb(cfg, 'orders?id=eq.' + order.id, {
           method: 'PATCH',
           body: JSON.stringify({ status: next }),
@@ -426,9 +416,7 @@ async function speedupProcessingHourly(cfg, state) {
   if (Date.now() - lastAuto < 55 * 60 * 1000) return report; // ghante me ek dafa
   logData.last_auto_at = new Date().toISOString();
   await saveSpeedupLog(cfg, state);
-  const orders = await sb(cfg,
-    'orders?status=eq.processing&provider_order_id=not.is.null&order=created_at.asc&limit=20' +
-    '&select=id,service_id,provider_order_id,user_id');
+  const orders = await sb(cfg, 'orders?status=eq.processing&provider_order_id=not.is.null&order=created_at.asc&limit=20&select=id,service_id,provider_order_id,user_id');
   for (const order of orders || []) {
     report.checked++;
     try {
@@ -543,11 +531,11 @@ async function checkProviderBalancesHourly(cfg, state) {
 // Rozana ek dafa: providers se taaza rates. Rate badla ho to margin ke
 // saath update, jo service provider par na mile wo band (active=false).
 // Manual services (bina provider_service_id) ko haath nahi lagta.
-async function refreshProviderRatesDaily(cfg, state) {
+async function refreshProviderRatesDaily(cfg, state, force) { /* AUTO TEST SYSTEM: har 6 ghante provider catalogue se har service test; jo service provider par na mile / rate-min-max kharab / provider configured na ho = work nahi karti: orders wali hide (history + status sync ke liye), bina orders wali DELETE. Manual services ko haath nahi. Provider API fail ho to kuch delete nahi. */
   const st = await loadSettingsMap(cfg, state);
-  if (!featOnW(st, 'feat_rate_refresh')) return;
+  if (!force && !featOnW(st, 'feat_rate_refresh')) return;
   const last = Date.parse(st.rate_refresh_at || '') || 0;
-  if (Date.now() - last < 24 * 60 * 60 * 1000) return; // roz ek dafa
+  if (!force && Date.now() - last < 6 * 60 * 60 * 1000) return; // auto-test har 6 ghante
   const providers = await loadProviders(cfg, state);
   if (!providers.length) return;
   const margin = parseFloat(st.margin_percent); const marginPct = isFinite(margin) ? margin : 60;
@@ -561,12 +549,12 @@ async function refreshProviderRatesDaily(cfg, state) {
     (rows || []).forEach((r) => mine.push(r));
     if (!rows || rows.length < 1000) break;
   }
-  let updated = 0, disabled = 0, checked = 0; const lines = [];
+  let updated = 0, disabled = 0, checked = 0, deleted = 0; const lines = []; const deadHide = []; const deadDel = []; const usedSvc = new Set(); let ordersOk = false; try { for (let f2 = 0; f2 < 100000; f2 += 1000) { const orows = await sb(cfg, 'orders?select=service_id&limit=1000&offset=' + f2); (orows || []).forEach((o) => { if (o.service_id != null) usedSvc.add(String(o.service_id)); }); if (!orows || orows.length < 1000) break; } ordersOk = true; } catch (e) { log('AutoTest orders load fail, delete skip sirf hide hoga:', e.message); } const killSvc = (r, why) => { lines.push('AUTO-TEST dead #' + r.id + ' ' + (r.name || '') + ' (' + why + ')'); if (!ordersOk || usedSvc.has(String(r.id))) { if (r.active) { deadHide.push({ ...r, active: false }); disabled++; } } else if (!deadDel.includes(r.id)) deadDel.push(r.id); };
   for (const p of providers) {
     let raw;
     try { raw = await providerCall(cfg, { action: 'services' }, p); }
     catch (e) { lines.push(p.name + ': fail (' + e.message + ')'); continue; }
-    if (!Array.isArray(raw)) { lines.push(p.name + ': services list nahi mili'); continue; }
+    if (!Array.isArray(raw) || raw.length < 10) { lines.push(p.name + ': services list nahi mili/bohat choti, auto-test skip, kuch delete nahi'); continue; }
     const byId = {};
     raw.forEach((s) => { byId[String(s.service)] = s; });
     const rows = mine.filter((r) => providerSlug(r.provider) === providerSlug(p.name) &&
@@ -575,14 +563,14 @@ async function refreshProviderRatesDaily(cfg, state) {
     rows.forEach((r) => {
       checked++;
       const s = byId[String(r.provider_service_id)];
-      if (!s) { if (r.active) { ups.push({ ...r, active: false }); disabled++; } return; }
+      if (!s) { killSvc(r, 'provider catalogue me nahi'); return; }
       const cost = parseFloat(s.rate);
-      if (!(cost >= 0)) return;
+      if (!(cost > 0) || !(parseInt(s.min) > 0) || !(parseInt(s.max) >= parseInt(s.min))) { killSvc(r, 'rate/min/max kharab'); return; }
       const newRate = Math.round(cost * usdRate * (1 + marginPct / 100) * 100) / 100;
       const newMin = parseInt(s.min) || r.min;
       const newMax = parseInt(s.max) || r.max;
-      if (newRate !== Number(r.rate) || newMin !== Number(r.min) || newMax !== Number(r.max) || !r.active) {
-        ups.push({ ...r, rate: newRate, min: newMin, max: newMax, active: true });
+      if (newRate !== Number(r.rate) || newMin !== Number(r.min) || newMax !== Number(r.max)) {
+        ups.push({ ...r, rate: newRate, min: newMin, max: newMax, active: r.active }); /* hidden service ko auto-test khud active NAHI karega */
         updated++;
       }
     });
@@ -600,7 +588,7 @@ async function refreshProviderRatesDaily(cfg, state) {
       JSON.stringify({ at: new Date().toISOString(), checked: checked, updated: updated, disabled: disabled, lines: lines }));
     await saveSetting(cfg, state, 'rate_refresh_at', new Date().toISOString());
   } catch (e) { log('Rate refresh report save fail:', e.message); }
-  log('Rates taaza:', 'check', checked, 'update', updated, 'band', disabled);
+  const slugs = new Set(providers.map((p) => providerSlug(p.name))); mine.forEach((r) => { if (String(r.provider_service_id || '').trim() !== '' && !slugs.has(providerSlug(r.provider))) { checked++; killSvc(r, 'provider configured nahi: ' + (r.provider || 'khali')); } }); for (let i = 0; i < deadHide.length; i += 100) { try { await sb(cfg, 'services', { method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=representation' }, body: JSON.stringify(deadHide.slice(i, i + 100)) }); } catch (e) { log('AutoTest hide fail:', e.message); } } for (let i = 0; i < deadDel.length; i += 100) { const chunk = deadDel.slice(i, i + 100); try { await sb(cfg, 'services?id=in.(' + chunk.map((x) => encodeURIComponent(x)).join(',') + ')', { method: 'DELETE' }); deleted += chunk.length; } catch (e) { log('AutoTest delete fail:', e.message); } } try { await saveSetting(cfg, state, 'service_autotest_report_api_key_data', JSON.stringify({ at: new Date().toISOString(), checked: checked, updated: updated, hidden_dead: disabled, deleted_dead: deleted, lines: lines.slice(0, 200) })); } catch (e) { log('AutoTest report save fail:', e.message); } log('AUTO-TEST services:', 'check', checked, 'update', updated, 'dead-hide', disabled, 'dead-delete', deleted);
 }
 
 // Order cancel/fail par customer balance khud wapis (auto refund).
@@ -608,7 +596,7 @@ async function refreshProviderRatesDaily(cfg, state) {
 // jo order pehle cancelled ho chuka, us par dobara refund nahi hota.
 async function refundCancelledOrder(cfg, state, order) {
   const claimed = await sb(cfg,
-    'orders?id=eq.' + order.id + '&status=eq.processing',
+    'orders?id=eq.' + order.id + '&status=in.(processing,completed)',
     { method: 'PATCH', body: JSON.stringify({ status: 'cancelled' }) });
   if (!claimed || !claimed.length) {
     log('Order #' + order.id + ' refund skip — status pehle badal chuka (duplicate guard)');
@@ -638,7 +626,7 @@ async function refundCancelledOrder(cfg, state, order) {
 // processing se partial claim hota hai — dobara run par refund nahi hota.
 async function refundPartialOrder(cfg, state, order, data, autoRefund) {
   const claimed = await sb(cfg,
-    'orders?id=eq.' + order.id + '&status=eq.processing',
+    'orders?id=eq.' + order.id + '&status=in.(processing,completed)',
     { method: 'PATCH', body: JSON.stringify({ status: 'partial' }) });
   if (!claimed || !claimed.length) {
     log('Order #' + order.id + ' partial refund skip — status pehle badal chuka (duplicate guard)');
@@ -698,7 +686,7 @@ async function saveDispatchReport(cfg, state) {
   } catch (e) { log('Dispatch report save fail:', e.message); }
 }
 
-async function runOnce(env) {
+async function runOnce(env, forceTest) {
   const cfg = getConfig(env);
   const state = { errorColumnKnown: null, sentTotal: 0 };
   if (cfg.missing.length) {
@@ -710,7 +698,7 @@ async function runOnce(env) {
   await checkProcessingOrders(cfg, state);
   // Har ghante provider balance alert, rozana rates taaza (andar time check hai)
   try { await checkProviderBalancesHourly(cfg, state); } catch (e) { log('Provider balance hourly fail:', e.message); }
-  try { await refreshProviderRatesDaily(cfg, state); } catch (e) { log('Rates daily refresh fail:', e.message); }
+  try { await refreshProviderRatesDaily(cfg, state, forceTest); } catch (e) { log('Service auto-test fail:', e.message); }
   try { await weeklyBackupNote(cfg, state); } catch (e) { log('Backup note fail:', e.message); }
   try { await checkDepositReminders(cfg, state); } catch (e) { log('Deposit reminder fail:', e.message); }
   try { await sweepDuplicateDeposits(cfg, state); } catch (e) { log('Duplicate deposit sweep fail:', e.message); }
@@ -1817,7 +1805,7 @@ export default {
     if (url.pathname === '/run') {
       // Manual ek dafa chalao (test ke liye)
       try {
-        const result = await runOnce(env);
+        const result = await runOnce(env, url.searchParams.get('test') === '1'); /* /run?test=1 = foran service auto-test + dead delete */
         return Response.json(result);
       } catch (e) {
         return Response.json({ ok: false, error: 'Kaam nahi ho saka — kuch dair baad dobara try karein' }, { status: 500 });
