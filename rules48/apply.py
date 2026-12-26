@@ -140,3 +140,9 @@ try:
 except Exception as _e:print('LIVE_HEADERS_ERR',_e)
 
 _t=f.read_text();_t=_t.replace("'Content-Type':'application/json'","'Content-Type':'text/plain'");f.write_text(_t);print('API_SIMPLE_REQUEST')
+
+_t=f.read_text();_parts=_t.split('<script>/*ADMIN_RULES_PANEL*/')
+print('ADMIN_PANEL_COPIES',len(_parts)-1)
+if len(_parts)>2:
+    _t=_parts[0]+'<script>/*ADMIN_RULES_PANEL*/'+_parts[-1]
+f.write_text(_t);print('ADMIN_PANEL_DEDUPED')
