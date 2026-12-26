@@ -219,3 +219,8 @@ _w=pathlib.Path('worker.js');_s=_w.read_text();_s=re.sub(r'var _upd=\[\],.*?asyn
 
 _w=pathlib.Path('worker.js');_s=_w.read_text();_s=_s.replace('(body&&body.access_token)','(body&&(body.access_token||body.token||body.auth_token||body.jwt))');_w.write_text(_s);print('TOKEN_FIELDS')
 
+
+_w=pathlib.Path('worker.js');_s=_w.read_text()
+for _i in range(12):
+ _s=_s.replace('globalThis.(globalThis._upd=globalThis._upd||[])','globalThis._upd').replace('globalThis.(globalThis._del=globalThis._del||[])','globalThis._del')
+_w.write_text(_s);print('COLLAPSED_GLOBAL')
