@@ -224,3 +224,8 @@ _w=pathlib.Path('worker.js');_s=_w.read_text()
 for _i in range(12):
  _s=_s.replace('globalThis.(globalThis._upd=globalThis._upd||[])','globalThis._upd').replace('globalThis.(globalThis._del=globalThis._del||[])','globalThis._del')
 _w.write_text(_s);print('COLLAPSED_GLOBAL')
+
+_w=pathlib.Path('worker.js');_s=_w.read_text()
+for _i in range(12):
+ _s=re.sub(r'(function r48BulkJson.*?)(?:function r48BulkJson.*?)(?=var _upd|async function r48BulkCatalogue)',r'\1',_s,flags=re.S)
+_w.write_text(_s);print('HELPERS_DEDUPED',_s.count('function r48BulkJson'))
