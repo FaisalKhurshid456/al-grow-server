@@ -124,3 +124,6 @@ f.write_text(_t);print('ADMIN_IMMEDIATE_FINAL')
 _p=pathlib.Path('frontend/og-image.png');_d=_p.read_bytes();_i=_d.find(b'PNG');_d=bytes([137])+_d[_i:];_p.write_bytes(_d);print('PNG_HEADER_FINAL',list(_d[:8]))
 
 _t=f.read_text();_t=_t.replace("let data=await api('/admin-rules');",'let data=null;');f.write_text(_t);print('ADMIN_NOWAIT')
+
+import subprocess
+_t=f.read_text();_i=_t.rfind('RULES48_FRONTEND_START');_j=_t.rfind('RULES48_FRONTEND_END');pathlib.Path('/tmp/patch.js').write_text(_t[_t.rfind('<script>',0,_i)+8:_t.find('</script>',_j)]);_r=subprocess.run(['node','--check','/tmp/patch.js'],capture_output=True,text=True);print('PATCH_SYNTAX',_r.returncode,_r.stderr[:2000])
