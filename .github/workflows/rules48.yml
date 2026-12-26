@@ -10,21 +10,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Fetch live frontend and audit (rule 50 pre-deploy tests)
+      - name: Rule 50 pre-deploy tests - fetch latest live, apply rules, dry-run routing
         run: |
           set -e
           mkdir -p frontend
           curl -fsSL https://al-grow.pages.dev/ -o frontend/index.html
-          for f in robots.txt sitemap.xml favicon.ico manifest.json; do curl -fsSL "https://al-grow.pages.dev/$f" -o "frontend/$f" || rm -f "frontend/$f"; done
-          ls -la frontend; wc -c frontend/index.html
-          grep -oiE 'https://[a-z0-9.-]+(workers\.dev|supabase\.co)[a-z0-9./_-]*' frontend/index.html | sort -u | head -20
-          grep -oiE '(login|deposit|order|place order|add funds)' frontend/index.html | sort | uniq -c
+          for f in robots.txt sitemap.xml manifest.json; do curl -fsSL "https://al-grow.pages.dev/$f" -o "frontend/$f" || rm -f "frontend/$f"; done
+          grep -qi 'login' frontend/index.html && grep -qi 'deposit' frontend/index.html && grep -qi 'order' frontend/index.html && echo ROUTES_PRESENT_OK
+          python3 rules48/apply.py
           node --check worker.js && echo WORKER_SYNTAX_OK
-          grep -c 'rules48' frontend/index.html || true
-      - name: Commit fetched frontend
+          node --check rules48/frontend-patch.js && echo FRONTEND_PATCH_SYNTAX_OK
+          grep -q 'RULES48_START' worker.js && grep -q 'RULES48_FRONTEND_START' frontend/index.html && echo PATCHES_PRESENT_OK
+          node -e "const fs=require('fs');eval(fs.readFileSync('rules48/worker-append.js','utf8'));const d=globalThis.__r48.r48RouteDecision;const orig={id:1,provider:'A',category:'Instagram Followers',name:'IG Followers Refill 30 Day',min_quantity:10,max_quantity:10000,price_per_1000:200};const good={id:2,provider:'B',category:'Instagram Followers',name:'IG Followers Refill No Drop',min_quantity:10,max_quantity:10000,price_per_1000:220,provider_rate_per_1000:150,average_time:'1 hour',is_active:true};const cheapNoRefill={id:3,provider:'C',category:'Instagram Followers',name:'IG Followers No Refill',min_quantity:10,max_quantity:10000,price_per_1000:100,provider_rate_per_1000:50,is_active:true};const expensive=Object.assign({},good,{id:4,provider_rate_per_1000:500});const base={order:{quantity:1000,charge:200},original:orig,settings:{routing_preference:'quality',margin_floor_pct:5},providerBalances:{B:1000,C:1000}};const cases=[['primary down',Object.assign({},base,{candidates:[good,cheapNoRefill],primaryError:'provider down'})],['balance kam',Object.assign({},base,{candidates:[good],providerBalances:{B:10},primaryError:'insufficient balance'})],['reject',Object.assign({},base,{candidates:[good],primaryError:'order rejected invalid service'})],['unknown timeout',Object.assign({},base,{candidates:[good],primaryError:'timeout unknown'})],['backup mehnga margin loss',Object.assign({},base,{candidates:[expensive],primaryError:'provider down'})],['backup kamtar quality no-refill',Object.assign({},base,{candidates:[cheapNoRefill],primaryError:'provider down'})],['already accepted',Object.assign({},base,{order:{quantity:1000,charge:200,provider_order_id:'123'},candidates:[good],primaryError:'down'})]];for(const [name,input] of cases){const r=d(input);console.log('DRYRUN',name,'=>',r.action,'|',r.reason,r.choice?('| service '+r.choice.service.id+' cost '+r.choice.cost+' margin '+r.choice.margin):'')}const expect={};console.log('DRYRUN_DONE no real money spent')"
+      - name: Commit worker and frontend
         run: |
           git config user.name 'al-grow-rules'
           git config user.email 'actions@github.com'
-          git add frontend
-          git diff --cached --quiet || git commit -m 'Fetch latest live frontend for rules implementation'
+          git add worker.js frontend rules48
+          git diff --cached --quiet || git commit -m 'Implement Faisal rules except 10 and 38 with quality-first auto-routing'
           git push
