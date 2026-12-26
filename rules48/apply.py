@@ -184,3 +184,5 @@ if len(_parts)>2:_s=_parts[0]+'async function r48BulkCatalogue'+_parts[-1]
 _s=_s.replace('const _pn=','var _pn=');_w.write_text(_s);print('WORKER_DEDUPED',_s.count('r48BulkCatalogue'))
 
 _w=pathlib.Path('worker.js');_s=_w.read_text();_s=_s.replace('const byPlatform=','var byPlatform=');_w.write_text(_s);print('BYPLATFORM_VAR')
+
+_w=pathlib.Path('worker.js');_s=_w.read_text();_s=_s.replace('const _r48BulkOrig=r48Handle;r48Handle=',"const _r48BulkOrig=(typeof r48Handle!=='undefined'?r48Handle:async()=>r48Json({ok:false,error:'unknown route'},404));globalThis.r48Handle=");_w.write_text(_s);print('R48HANDLE_FALLBACK')
