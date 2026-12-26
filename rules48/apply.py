@@ -62,6 +62,12 @@ for _a in ['og-image.png','_headers']:
 
 
 _t=f.read_text()
+_old="function token(){for(let i=0;i<localStorage.length;i++){try{const v=JSON.parse(localStorage.getItem(localStorage.key(i)));const t=v&&(v.access_token||v.currentSession&&v.currentSession.access_token||v.session&&v.session.access_token);if(t)return t}catch(e){}}return null}"
+_new='function token(){for(const st of [localStorage,sessionStorage]){for(let i=0;i<st.length;i++){const raw=st.getItem(st.key(i))||"";const m=raw.match(/access_token[^A-Za-z0-9_-]+([A-Za-z0-9._-]+)/);if(m&&m[1].length>20)return m[1]}}return null}'
+_t=_t.replace(_old,_new)
+f.write_text(_t);print('TOKEN_SCAN_FIXED',_old in _t)
+
+_t=f.read_text()
 _t=_t.replace('find(b=>/submit deposit/i.test(b.textContent))','find(b=>/deposit submit/i.test(b.textContent))')
 _t=_t.replace("const file=document.querySelector('input[type=file]');if(file)file.required=true;","const file=document.querySelector('input[type=file]')||[...document.querySelectorAll('input')].find(i=>/screenshot/i.test(i.placeholder||''));")
 _t=_t.replace('if(file&&!file.files.length)','if(file&&!((file.files&&file.files.length)||(file.value&&file.value.trim())))')
