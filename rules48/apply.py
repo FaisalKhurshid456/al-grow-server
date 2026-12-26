@@ -138,3 +138,5 @@ import urllib.request as _u
 try:
     _r=_u.urlopen(_u.Request('https://al-grow.pages.dev/',headers={'User-Agent':'Mozilla/5.0'}),timeout=20);print('LIVE_HEADERS',_r.status,_r.headers.get('X-Content-Type-Options'),_r.headers.get('X-Frame-Options'),_r.headers.get('Cache-Control'))
 except Exception as _e:print('LIVE_HEADERS_ERR',_e)
+
+_t=f.read_text();_t=_t.replace("'Content-Type':'application/json'","'Content-Type':'text/plain'");f.write_text(_t);print('API_SIMPLE_REQUEST')
