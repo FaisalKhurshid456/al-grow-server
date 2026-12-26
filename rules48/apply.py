@@ -238,3 +238,6 @@ _f=pathlib.Path('frontend/index.html');_h=_f.read_text();_h=_h.replace("document
 
 _w=pathlib.Path('worker.js');_s=_w.read_text();_s=_s.replace("'margin_floor'","'margin_floor','maintenance_mode'");_w.write_text(_s);print('MAINTENANCE_SETTING')
 
+
+_w=pathlib.Path('worker.js');_s=_w.read_text();_s=_s.replace("'margin_floor_pct'","'margin_floor_pct','maintenance_mode'");_w.write_text(_s);print('MAINTENANCE_SETTING2',_s.count('maintenance_mode'))
+
