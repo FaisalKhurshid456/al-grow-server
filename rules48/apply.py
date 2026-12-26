@@ -235,3 +235,6 @@ _w=pathlib.Path('worker.js');_s=_w.read_text();_h="const r48Days=s=>{const n=Str
 _w=pathlib.Path('worker.js');_s=_w.read_text();_s=_s.replace("S=await get('services?select=*&limit=1000');const provs","try{if(typeof upd!=='undefined')for(const u of upd){await fetch(cfg.SUPABASE_URL+'/rest/v1/services?id=eq.'+encodeURIComponent(u.id),{method:'PATCH',headers:{apikey:cfg.SUPABASE_SERVICE_KEY,Authorization:'Bearer '+cfg.SUPABASE_SERVICE_KEY,'Content-Type':'application/json'},body:JSON.stringify({category:u.category,active:u.active})})}}catch(e){} S=await get('services?select=*&limit=1000');const provs",1);_w.write_text(_s);print('PATCH_FLUSH')
 
 _f=pathlib.Path('frontend/index.html');_h=_f.read_text();_h=_h.replace("document.querySelectorAll('*').forEach(e=>{if(e.children.length===0&&/^89$/.test((e.textContent||'').trim()))e.textContent='67'})",'');_h=_h.replace("e.textContent='89'","e.textContent='67'");_f.write_text(_h);print('COUNT_SCOPED_67')
+
+_w=pathlib.Path('worker.js');_s=_w.read_text();_s=_s.replace("'margin_floor'","'margin_floor','maintenance_mode'");_w.write_text(_s);print('MAINTENANCE_SETTING')
+
