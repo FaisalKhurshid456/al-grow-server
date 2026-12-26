@@ -122,3 +122,5 @@ if len(_blocks)>1:
 _t=_t.replace("let data=await api('/admin-rules');","let data=null;api('/admin-rules').then(d=>{if(d&&d.ok){const elx=document.getElementById('r48-admin');if(elx)elx.dataset.api='ok'}});")
 f.write_text(_t);print('ADMIN_IMMEDIATE_FINAL')
 _p=pathlib.Path('frontend/og-image.png');_d=_p.read_bytes();_i=_d.find(b'PNG');_d=bytes([137])+_d[_i:];_p.write_bytes(_d);print('PNG_HEADER_FINAL',list(_d[:8]))
+
+_t=f.read_text();_t=_t.replace("let data=await api('/admin-rules');",'let data=null;');f.write_text(_t);print('ADMIN_NOWAIT')
