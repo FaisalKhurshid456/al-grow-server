@@ -60,6 +60,12 @@ for _a in ['og-image.png','_headers']:
     except Exception as _e:
         print('ASSET_SKIP',_a,_e)
 
+
+_t=f.read_text()
+_t=_t.replace('find(b=>/submit deposit/i.test(b.textContent))','find(b=>/deposit submit/i.test(b.textContent))')
+_t=_t.replace("const file=document.querySelector('input[type=file]');if(file)file.required=true;","const file=document.querySelector('input[type=file]')||[...document.querySelectorAll('input')].find(i=>/screenshot/i.test(i.placeholder||''));")
+_t=_t.replace('if(file&&!file.files.length)','if(file&&!((file.files&&file.files.length)||(file.value&&file.value.trim())))')
+f.write_text(_t);print('DEPOSIT_SELECTORS_FIXED')
 _h=pathlib.Path('frontend/index.html');_t=_h.read_text()
 _t=_t.replace("find(b=>/place order/i.test(b.textContent))","find(b=>/^(submit|place order)$/i.test(b.textContent.trim())&&/order/i.test(location.hash))")
 _t=_t.replace("const selects=document.querySelectorAll('select');const svc=selects[1]?selects[1].selectedOptions[0].textContent:'';","const dd=[...document.querySelectorAll('button')].filter(b=>/▾/.test(b.textContent));const svc=dd[1]?dd[1].textContent:'';")
@@ -69,3 +75,4 @@ _t=_t.replace("const cat=selects[0]?selects[0].selectedOptions[0].textContent:''
 _t=_t.replace('/username|link/i','/tiktok|instagram|youtube|facebook|username|link/i')
 _t=_t.replace(r'/Min:\s*([0-9,]+)\s*Max:\s*([0-9,]+)/i',r'/Minimum:\s*([0-9,]+)[\s\S]*?Maximum:\s*([0-9,]+)/i')
 _h.write_text(_t);print('FRONTEND_SELECTORS_FIXED')
+_h=pathlib.Path('frontend/index.html');
