@@ -59,3 +59,13 @@ for _a in ['og-image.png','_headers']:
             pathlib.Path('frontend/'+_a).write_bytes(_d);print('ASSET',_a,len(_d))
     except Exception as _e:
         print('ASSET_SKIP',_a,_e)
+
+_h=pathlib.Path('frontend/index.html');_t=_h.read_text()
+_t=_t.replace("find(b=>/place order/i.test(b.textContent))","find(b=>/^(submit|place order)$/i.test(b.textContent.trim())&&/order/i.test(location.hash))")
+_t=_t.replace("const selects=document.querySelectorAll('select');const svc=selects[1]?selects[1].selectedOptions[0].textContent:'';","const dd=[...document.querySelectorAll('button')].filter(b=>/▾/.test(b.textContent));const svc=dd[1]?dd[1].textContent:'';")
+_t=_t.replace("const s=selects[1]?selects[1].selectedOptions[0].textContent:'';","const s=dd[1]?dd[1].textContent:'';")
+_t=_t.replace('selects.forEach','dd.forEach')
+_t=_t.replace("const cat=selects[0]?selects[0].selectedOptions[0].textContent:'';const service=selects[1]?selects[1].selectedOptions[0].textContent:'';","const dd2=[...document.querySelectorAll('button')].filter(b=>/▾/.test(b.textContent));const cat=dd2[0]?dd2[0].textContent:'';const service=dd2[1]?dd2[1].textContent:'';")
+_t=_t.replace('/username|link/i','/tiktok|instagram|youtube|facebook|username|link/i')
+_t=_t.replace(r'/Min:\s*([0-9,]+)\s*Max:\s*([0-9,]+)/i',r'/Minimum:\s*([0-9,]+)[\s\S]*?Maximum:\s*([0-9,]+)/i')
+_h.write_text(_t);print('FRONTEND_SELECTORS_FIXED')
