@@ -1722,6 +1722,8 @@ async function handleDepositSubmit(request, env) {
     const dep = Array.isArray(ins) ? ins[0] : ins;
     return proxyJson({ ok: true, deposit_id: dep && dep.id });
   } catch (e) {
+    if (/deposits_txn_norm_unique|duplicate key|23505/i.test(e.message))
+      return proxyJson({ ok: false, duplicate: true, warning: DUP_TXN_WARNING });
     log('Deposit submit error:', e.message);
     return proxyJson({ ok: false, error: 'Deposit submit nahi ho saka — kuch dair baad dobara try karein' }, 500);
   }
