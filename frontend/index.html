@@ -3071,6 +3071,7 @@ const SMART_TYPE_PATTERNS=[
 ];
 function smartTypeFromText(text){
   const t=' '+String(text||'').toLowerCase()+' ';
+  if(/profile\s*(visits?|views?)/.test(t)) return 'Profile Visits';
   const live=/\blive\b|livestream|live stream/.test(t);
   let best=null,bestPos=1e9;
   SMART_TYPE_PATTERNS.forEach(([type,re])=>{
@@ -3090,8 +3091,21 @@ function smartServiceType(name,category){
 // Har platform+type ki 2 categories: [Cheapest] sab se sasti working (ghareeb ke liye),
 // [Premium] refill/guarantee/non-drop/HQ/real/fast wali achi quality (ameer ke liye).
 function tierFromCategory(cat){
-  const m=String(cat||'').match(/\[(premium|cheapest)\]/i);
+  const m=String(cat||'').match(/\[(premium|cheapest)\b[^\]]*\]/i);
   return m?(m[1].toLowerCase()==='premium'?'Premium':'Cheapest'):null;
+}
+// Refill muddat naam/category se: Lifetime / 30 / 60 / 365 Days Refill (customer label ke liye)
+function refillDurationLabel(name,category){
+  const t=(String(name||'')+' '+String(category||'')).toLowerCase();
+  if(/no[\s-]?refill|non[\s-]?refill|without refill|no guarantee/.test(t)) return null;
+  if(/life\s*time/.test(t)) return 'Lifetime Refill';
+  let m=t.match(/(\d+)\s*(?:days?|d)\b[^|]{0,25}(?:refill|guarantee)/)||t.match(/(?:refill|guarantee)[^|]{0,15}(\d+)\s*(?:days?|d)\b/)||t.match(/premium[\s-]*(\d+)\s*d\b/);
+  if(m) return m[1]+' Days Refill';
+  if(/refill|guarantee|guaranteed/.test(t)) return 'Refill';
+  return null;
+}
+function hasNoRefillMark(name,category){
+  return /no[\s-]?refill|non[\s-]?refill|without refill|no guarantee/.test((String(name||'')+' '+String(category||'')).toLowerCase());
 }
 function tierRankCat(cat){ const t=tierFromCategory(cat); return t==='Cheapest'?0:(t==='Premium'?1:2); }
 function baseCategory(name,category){
@@ -3102,12 +3116,16 @@ function baseCategory(name,category){
     if(prefix && prefix.toLowerCase()!=='other') platform=prefix;
   }
   if(type==='Other'){
-    const old=String(category||'').replace(/\s*\[(premium|cheapest)\]\s*/i,' ').trim();
+    const old=String(category||'').replace(/\s*\[(premium|cheapest)\b[^\]]*\](\s*-\s*no support)?\s*/gi,' ').trim();
     return old||(platform+' » Other');
   }
   return platform+' » '+type;
 }
-function tierCategoryName(base,tier){ return base+' ['+tier+']'; }
+function tierCategoryName(base,tier,svc){
+  if(tier==='Cheapest') return base+' [Cheapest] - No Support';
+  const dur=svc?refillDurationLabel(svc.name,svc.category):null;
+  return base+' [Premium'+(dur?' - '+dur:'')+']';
+}
 function medianRate(rates){
   const a=(rates||[]).filter(r=>Number(r)>0).map(Number).sort((x,y)=>x-y);
   if(!a.length) return 0;
@@ -3136,7 +3154,7 @@ function serviceTier(name,category,opts){
 function smartCategory(name,category,opts){
   const base=baseCategory(name,category);
   if(smartServiceType(name,category)==='Other') return base;
-  return tierCategoryName(base,serviceTier(name,category,opts));
+  return tierCategoryName(base,serviceTier(name,category,opts),{name:name,category:category});
 }
 // Poore platform+type group ko Premium/Cheapest me baanto (rate + naam dono dekh kar).
 // Cheapest folder kabhi khaali na rahe: sab premium nishan wali hon to sab se sasti aadhi Cheapest.
@@ -3191,15 +3209,22 @@ function applyTierCategories(list,rateFn){
     const g=groups[base];
     if(smartServiceType(g[0].name,g[0].category)==='Other') return;
     const map=classifyTiersInGroup(g,rateFn);
-    g.forEach(x=>{ x.category=tierCategoryName(base,map.get(x)); });
+    g.forEach(x=>{
+      let tier=tierFromCategory(x.category)||map.get(x);
+      // Naam wazeh mismatch ho to naam jeetega: NO REFILL kabhi Premium nahi,
+      // refill/lifetime/guarantee wali kabhi Cheapest (No Support) nahi.
+      if(hasNoRefillMark(x.name,'')) tier='Cheapest';
+      else if(refillDurationLabel(x.name,'')) tier='Premium';
+      x.category=tierCategoryName(base,tier,x);
+    });
   });
   return list;
 }
 function isPremiumService(name,refill){
   const t=String(name||'').toLowerCase();
-  if(refill && !/no refill|non refill|without refill/.test(t)) return true;
-  return /refill|guarantee|guaranteed|non[\s-]?drop|lifetime|permanent|premium|\bhq\b|high quality|\breal\b|organic|instant|super ?fast|\bfast\b|custom|monetiz/.test(t)
-    && !/no refill|non refill|without refill/.test(t);
+  if(hasNoRefillMark(name,'')) return false;
+  if(refill) return true;
+  return /refill|guarantee|guaranteed|non[\s-]?drop|lifetime|permanent|premium|\bhq\b|high quality|\breal\b|organic|instant|super ?fast|\bfast\b|custom|monetiz/.test(t);
 }
 function premiumScore(name,refill){
   const t=String(name||'').toLowerCase(); let sc=0;
@@ -3208,7 +3233,7 @@ function premiumScore(name,refill){
   if(/premium|\bhq\b|high quality/.test(t)) sc+=20;
   if(/\breal\b|organic|active/.test(t)) sc+=15;
   if(/instant|super ?fast|\bfast\b/.test(t)) sc+=10;
-  if(/no refill|non refill|without refill/.test(t)) sc-=30;
+  if(/no[\s-]?refill|non[\s-]?refill|without refill|no guarantee/.test(t)) sc-=30;
   return sc;
 }
 
@@ -3266,7 +3291,7 @@ function analyzeServiceCleanup(rows){
     const mix=pickTierSelection(candidates,CLEANUP_KEEP_PER_GROUP,r=>Number(r.rate));
     const base=baseCategory(candidates[0].name,candidates[0].category);
     candidates.forEach(r=>{
-      if(mix.has(r)){ r._mixRole=mix.get(r); r._targetCategory=tierCategoryName(base,mix.get(r)); keep.push(r); }
+      if(mix.has(r)){ r._mixRole=mix.get(r); r._targetCategory=tierCategoryName(base,mix.get(r),r); keep.push(r); }
       else if(Number(r.rate)>cheapest*CLEANUP_EXPENSIVE_FACTOR){
         off.push({row:r,reason:'expensive',why:'Sab se sasti proper se '+(Number(r.rate)/cheapest).toFixed(1)+' guna mehngi, [Premium] best 5 me bhi nahi aayi'}); reasons.expensive++;
       }
@@ -3334,7 +3359,7 @@ async function previewCategoryFix(){
       const isOther=smartServiceType(g[0].name,g[0].category)==='Other';
       const map=isOther?null:classifyTiersInGroup(g,r=>Number(r.rate||0));
       g.forEach(r=>{
-        const sahi=isOther?base:tierCategoryName(base,map.get(r));
+        const sahi=isOther?base:tierCategoryName(base,map.get(r),r);
         if(sahi.replace(/\s+/g,' ').trim().toLowerCase()!==String(r.category||'').replace(/\s+/g,' ').trim().toLowerCase())
           changes.push({row:r,from:r.category||'(khaali)',to:sahi});
       });
@@ -3619,7 +3644,7 @@ function analyzeProviderServices(rawList,providerName,append){
       x.groupCheapest=cheapest;
     });
     const tierMap=classifyTiersInGroup(g,x=>x.sellRs,x=>x.refill);
-    g.forEach(x=>{ x.tier=tierMap.get(x); x.category=tierCategoryName(baseCategory(x.name,x.rawCategory),x.tier); });
+    g.forEach(x=>{ x.tier=tierMap.get(x); x.category=tierCategoryName(baseCategory(x.name,x.rawCategory),x.tier,{name:x.name,category:x.rawCategory}); });
   });
   if(append){
     const have={}; importCandidates.forEach(x=>{ have[(x.provider||'')+'|'+x.provider_service_id]=true; });
@@ -3641,7 +3666,7 @@ function importSelectBest(silent){
   Object.values(groups).forEach(g=>{
     // Sab providers mila kar tier dobara baanto (PakSocialSMM + TechSMM ek sath hisaab)
     const tierMap=classifyTiersInGroup(g,x=>x.sellRs,x=>x.refill);
-    g.forEach(x=>{ x.tier=tierMap.get(x); x.category=tierCategoryName(baseCategory(x.name,x.rawCategory),x.tier); });
+    g.forEach(x=>{ x.tier=tierMap.get(x); x.category=tierCategoryName(baseCategory(x.name,x.rawCategory),x.tier,{name:x.name,category:x.rawCategory}); });
     // Sab se sasti working wali score kam ho tab bhi [Cheapest] ke liye eligible rahengi
     const working=g.filter(x=>!x.duplicate&&!cleanupBadName(x.name)&&!(x.avgMin!=null&&x.avgMin>10080));
     const cheapestWorking=new Set(working.slice().sort((a,b)=>a.sellRs-b.sellRs).slice(0,topN));
@@ -3659,7 +3684,7 @@ function importSelectBest(silent){
     eligible.forEach(x=>{
       if(mix.has(x)){
         x.selected=true; x.tier=mix.get(x);
-        x.category=tierCategoryName(baseCategory(x.name,x.rawCategory),x.tier);
+        x.category=tierCategoryName(baseCategory(x.name,x.rawCategory),x.tier,{name:x.name,category:x.rawCategory});
         x.reason='🏆 ['+x.tier+'] select — '+(x.tier==='Cheapest'?'sab se sasti working':'refill/guarantee/HQ/real/fast quality');
       }
       else x.reason='['+x.tier+'] best '+topN+' me nahi aayi';
