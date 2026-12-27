@@ -6409,13 +6409,68 @@ setInterval(render,800);render()})();
 
 /*LABELS_67*/(function(){function fix(){document.querySelectorAll('[role=option],option,button').forEach(e=>{const t=(e.textContent||'').trim();if(/\[Cheapest\]$/.test(t))e.textContent=t.replace('[Cheapest]','[Cheapest] - No Support');else if(/\[Premium\]$/.test(t))e.textContent=t.replace('[Premium]','[Premium - Refill]')});}setInterval(fix,300);fix()})();
 
-/*MAINTENANCE_MODE*/(function(){function allowed(){return /^#(admin|login|signin|auth)(\/|$)/.test(location.hash)}function fix(){let o=document.getElementById('maintenance-mode');if(allowed()){if(o)o.remove();return}if(o)return;o=document.createElement('div');o.id='maintenance-mode';o.style.cssText='position:fixed;inset:0;z-index:2147483647;background:#0f172a;color:#fff;display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;font-family:Arial,sans-serif';o.innerHTML='<div style="max-width:560px"><div style="font-size:54px">🛠️</div><h1 style="font-size:34px;margin:12px 0">Al-Grow Maintenance Mode</h1><p style="font-size:18px;line-height:1.6;color:#cbd5e1">Panel kuch dair ke liye maintenance par band hai. Naye orders aur deposits filhal band hain. Mojooda processing orders ka status sync jaari rahega. Thodi dair baad dobara try karein.</p></div>';document.body.appendChild(o)}setInterval(fix,300);addEventListener('hashchange',fix);fix()})();
 
-/*MAINTENANCE_TOGGLE*/(function(){let state='1';function jwts(){const out=[];for(const st of [localStorage,sessionStorage]){for(let i=0;i<st.length;i++){const raw=st.getItem(st.key(i))||'';const ms=raw.match(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g)||[];out.push(...ms)}}return[...new Set(out)]}function pay(t){try{return JSON.parse(atob(t.split('.')[1].replace(/-/g,'+').replace(/_/g,'/')))}catch(e){return{}}}function tok(){const a=jwts();return a.find(t=>pay(t).email)||a.find(t=>pay(t).aud==='authenticated')||a[0]||null}function anon(){const a=jwts();return a.find(t=>pay(t).role==='anon')||tok()}function base(){const m=document.documentElement.innerHTML.match(/https:\/\/[a-z0-9-]+\.supabase\.co/);return m?m[0]:null}async function load(){try{const b=base(),ak=anon();if(!b||!ak)return;const r=await fetch(b+'/rest/v1/settings?key=eq.maintenance_mode&select=value',{headers:{apikey:ak,Authorization:'Bearer '+ak}});if(r.ok){const j=await r.json();if(j&&j[0])state=(['on','1','true'].includes(String(j[0].value).toLowerCase())?'1':'0')}const s=document.getElementById('maintenance-toggle');if(s)s.value=state==='0'?'0':'1';const st=document.getElementById('maintenance-status');if(st)st.textContent=state==='0'?'OFF':'ON'}catch(e){}}function enforce(){if(state==='0'){const o=document.getElementById('maintenance-mode');if(o)o.remove()}}function render(){if(!/admin/.test(location.hash)||document.getElementById('maintenance-box'))return;const h=[...document.querySelectorAll('h1,h2')].find(x=>/Admin Panel/.test(x.textContent));if(!h)return;const box=document.createElement('div');box.id='maintenance-box';box.style.cssText='border:2px solid #dc2626;padding:14px;border-radius:12px;margin:14px 0;background:#fff7ed;color:#111;line-height:2';box.innerHTML='<h3>🛠️ Maintenance Mode</h3><div>Current status: <b id="maintenance-status">ON</b></div><label>Maintenance Mode <select id="maintenance-toggle"><option value="1">ON — customer/guest band, naye order/deposit band</option><option value="0">OFF — panel normal khula</option></select></label> <button id="maintenance-save" style="padding:8px 16px">Save Maintenance Mode</button><div style="font-size:13px;color:#555">Admin panel hamesha khula rahega. Processing orders ka status sync band nahi hoga.</div>';h.parentNode.insertBefore(box,h.nextSibling);load();document.getElementById('maintenance-save').onclick=async()=>{const v=document.getElementById('maintenance-toggle').value;state=v;let ok=false;try{const t=tok();const r=await fetch('https://al-grow-worker.khurshidfaisal76.workers.dev/admin-rules',{method:'POST',headers:{'Content-Type':'text/plain'},body:JSON.stringify({access_token:t,maintenance_mode:v})});const j=await r.json().catch(()=>({}));ok=!!j.ok}catch(e){}try{const b=base(),ak=anon(),t=tok();const r=await fetch(b+'/rest/v1/settings',{method:'POST',headers:{apikey:ak,Authorization:'Bearer '+t,'Content-Type':'application/json',Prefer:'resolution=merge-duplicates'},body:JSON.stringify({key:'maintenance_mode',value:v})});if(r.ok)ok=true}catch(e){}document.getElementById('maintenance-status').textContent=v==='0'?'OFF':'ON';alert(ok?'Maintenance Mode '+(v==='0'?'OFF':'ON')+' save ho gaya':'Save confirm nahi hua — dobara try karein');enforce()}}setInterval(()=>{render();enforce()},300);setInterval(load,5000);load()})();
 
-/*MAINTENANCE_BANNER_TEXT*/(function(){function fix(){const o=document.getElementById('maintenance-mode');if(!o||o.dataset.banner)return;o.dataset.banner='1';o.innerHTML='<div style="max-width:620px"><div style="font-size:54px">🛠️</div><h1 style="font-size:32px;margin:12px 0">Maintenance chal rahi hai</h1><p style="font-size:19px;line-height:1.6;color:#e2e8f0">Maintenance chal rahi hai - services check ki ja rahi hain, baraye meharbani intezar karein.</p><p style="font-size:18px;line-height:1.6;color:#cbd5e1">Maintenance in progress - services are being checked, please wait.</p><p style="color:#94a3b8">Naye orders aur deposits maintenance ke doran band hain. Mojooda processing orders ka status sync jaari rahega.</p></div>'}setInterval(fix,200);fix()})();
 
-/*MAINTENANCE_NO_ADMIN_LINK*/(function(){function fix(){const o=document.getElementById('maintenance-mode');if(!o)return;o.querySelectorAll('a').forEach(a=>{const p=a.closest('p');if(p)p.remove();else a.remove()})}setInterval(fix,200);fix()})();
 
+/*MAINTENANCE_FIXED*/(function(){
+let state=null; // null=unknown, '1'=on, '0'=off
+function jwts(){const out=[];for(const st of [localStorage,sessionStorage]){for(let i=0;i<st.length;i++){const raw=st.getItem(st.key(i))||'';const ms=raw.match(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g)||[];out.push(...ms)}}return[...new Set(out)]}
+function pay(t){try{return JSON.parse(atob(t.split('.')[1].replace(/-/g,'+').replace(/_/g,'/')))}catch(e){return{}}}
+function tok(){const a=jwts();return a.find(t=>pay(t).email)||a.find(t=>pay(t).aud==='authenticated')||null}
+function anon(){const a=jwts();return a.find(t=>pay(t).role==='anon')||null}
+function base(){const m=document.documentElement.innerHTML.match(/https:\/\/[a-z0-9-]+\.supabase\.co/);return m?m[0]:null}
+function allowed(){return /^#(admin|login|signin|auth)(\/|$)/.test(location.hash)}
+function overlay(){
+  let o=document.getElementById('maintenance-mode');
+  if(state!=='1'||allowed()){if(o)o.remove();return}
+  if(o)return;
+  o=document.createElement('div');o.id='maintenance-mode';
+  o.style.cssText='position:fixed;inset:0;z-index:2147483647;background:#0f172a;color:#fff;display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;font-family:Arial,sans-serif';
+  o.innerHTML='<div style="max-width:620px"><div style="font-size:54px">🛠️</div><h1 style="font-size:32px;margin:12px 0">Maintenance chal rahi hai</h1><p style="font-size:19px;line-height:1.6;color:#e2e8f0">Maintenance chal rahi hai - services check ki ja rahi hain, baraye meharbani intezar karein.</p><p style="font-size:18px;line-height:1.6;color:#cbd5e1">Maintenance in progress - services are being checked, please wait.</p><p style="color:#94a3b8">Naye orders aur deposits maintenance ke doran band hain. Mojooda processing orders ka status sync jaari rahega.</p></div>';
+  document.body.appendChild(o);
+}
+async function load(){
+  try{
+    const b=base(),ak=anon();if(!b||!ak)return;
+    const r=await fetch(b+'/rest/v1/settings?key=eq.maintenance_mode&select=value',{headers:{apikey:ak,Authorization:'Bearer '+ak}});
+    if(r.ok){const j=await r.json();state=(j&&j[0]&&['on','1','true'].includes(String(j[0].value).toLowerCase()))?'1':'0'}
+  }catch(e){}
+  const sel=document.getElementById('maintenance-toggle');if(sel&&state!==null)sel.value=state;
+  const st=document.getElementById('maintenance-status');if(st&&state!==null)st.textContent=state==='1'?'ON':'OFF';
+  overlay();
+}
+function render(){
+  if(!/admin/.test(location.hash)||document.getElementById('maintenance-box'))return;
+  const h=[...document.querySelectorAll('h1,h2')].find(x=>/Admin Panel/.test(x.textContent));if(!h)return;
+  const box=document.createElement('div');box.id='maintenance-box';
+  box.style.cssText='border:2px solid #dc2626;padding:14px;border-radius:12px;margin:14px 0;background:#fff7ed;color:#111;line-height:2';
+  box.innerHTML='<h3>🛠️ Maintenance Mode</h3><div>Current status: <b id="maintenance-status">…</b></div><label>Maintenance Mode <select id="maintenance-toggle"><option value="1">ON — customer/guest band, naye order/deposit band</option><option value="0">OFF — panel normal khula</option></select></label> <button id="maintenance-save" style="padding:8px 16px">Save Maintenance Mode</button><div style="font-size:13px;color:#555">Admin panel hamesha khula rahega. Processing orders ka status sync band nahi hoga.</div>';
+  h.parentNode.insertBefore(box,h.nextSibling);
+  if(state!==null){document.getElementById('maintenance-toggle').value=state;document.getElementById('maintenance-status').textContent=state==='1'?'ON':'OFF'}
+  document.getElementById('maintenance-save').onclick=async()=>{
+    const v=document.getElementById('maintenance-toggle').value;let ok=false;
+    try{
+      const r=await fetch('https://al-grow-worker.khurshidfaisal76.workers.dev/admin-rules',{method:'POST',headers:{'Content-Type':'text/plain'},body:JSON.stringify({access_token:tok(),maintenance_mode:v})});
+      const j=await r.json().catch(()=>({}));ok=!!j.ok&&String(j.maintenance_mode)===v;
+    }catch(e){}
+    if(!ok){
+      try{
+        const b=base(),ak=anon(),t=tok();
+        const r=await fetch(b+'/rest/v1/settings?on_conflict=key',{method:'POST',headers:{apikey:ak,Authorization:'Bearer '+t,'Content-Type':'application/json',Prefer:'resolution=merge-duplicates,return=representation'},body:JSON.stringify({key:'maintenance_mode',value:v})});
+        if(r.ok){const j=await r.json().catch(()=>[]);ok=!!(j&&j[0]&&String(j[0].value)===v)}
+      }catch(e){}
+    }
+    if(ok){state=v;try{siteSettings.maintenance_mode=v;applySiteSettings()}catch(e){}}
+    document.getElementById('maintenance-status').textContent=state==='1'?'ON':'OFF';
+    alert(ok?'Maintenance Mode '+(v==='0'?'OFF':'ON')+' save ho gaya':'Save confirm nahi hua — dobara try karein');
+    overlay();
+  };
+}
+setInterval(()=>{render();overlay()},500);
+setInterval(load,5000);
+addEventListener('hashchange',()=>{overlay();load()});
+load();
+})();
 </script></body>
 </html>
